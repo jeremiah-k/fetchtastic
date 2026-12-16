@@ -597,8 +597,16 @@ def build_bootloader_plan(
         )
 
     by_name: dict[str, set[str]] = {}
+    portable_names: dict[str, str] = {}
     for target_plan in targets:
         for asset in target_plan.assets:
+            # Two names differing only by case alias on common Windows and
+            # macOS filesystems, even when both are distinct upstream URLs.
+            prior = portable_names.setdefault(asset.name.casefold(), asset.name)
+            if prior != asset.name:
+                raise BootloaderManifestError(
+                    f"case-insensitive bootloader asset collision: {prior}, {asset.name}"
+                )
             by_name.setdefault(asset.name, set()).add(asset.sha256)
     conflicts = {name for name, digests in by_name.items() if len(digests) > 1}
     if conflicts:

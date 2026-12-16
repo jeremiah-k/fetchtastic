@@ -911,3 +911,23 @@ def test_cleanup_preserves_unrecognized_or_modified_release(tmp_path, extra):
     assert (root / name).exists()
     if extra:
         assert (root / "notes.txt").read_text() == "keep"
+
+
+@pytest.mark.parametrize("zip_digest", [SHA_A, SHA_B])
+def test_case_insensitive_asset_aliases_are_rejected(zip_digest):
+    raw = make_manifest()
+    slug = "WISCORE_RAK4631_BOARD"
+    raw["otafixSupportedTargets"].append("case-alias")
+    raw["otafixBleDfuByTarget"]["case-alias"] = dict(
+        raw["otafixBleDfuByTarget"]["rak4631"],
+        otafixBoardSlug=slug,
+        sha256=zip_digest,
+    )
+    raw["otafixByBoardId"]["Case Alias"] = {
+        "otafixBoardSlug": slug,
+        "sha256": SHA_C,
+    }
+    with pytest.raises(BootloaderManifestError, match="case-insensitive.*collision"):
+        build_bootloader_plan(
+            validate_bootloader_manifest(raw), ["rak4631", "case-alias"]
+        )
