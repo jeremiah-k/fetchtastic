@@ -420,10 +420,18 @@ class DownloadCLIIntegration:
         base = self._download_base_dir()
         if not base or not tag:
             return None
-        return self._first_existing_dir(
-            os.path.join(base, FIRMWARE_DIR_NAME, BOOTLOADERS_DIR_NAME),
-            tag,
-        )
+        path = os.path.join(base, FIRMWARE_DIR_NAME, BOOTLOADERS_DIR_NAME, tag)
+        try:
+            with os.scandir(path) as entries:
+                if any(
+                    entry.is_file(follow_symlinks=False)
+                    and entry.name.endswith((".uf2", ".zip"))
+                    for entry in entries
+                ):
+                    return path
+        except OSError:
+            pass
+        return None
 
     def _local_app_dir(
         self, tag: Optional[str], *, prerelease: bool = False
@@ -592,7 +600,10 @@ class DownloadCLIIntegration:
         # are not reported as downloads). NTFY inclusion is gated by
         # NOTIFY_ON_BOOTLOADERS (default False).
         downloaded_bootloaders: list[str] = []
-        if self.orchestrator:
+        if (
+            self.orchestrator
+            and self.orchestrator.bootloader_run_state == BootloaderRunState.FINALIZED
+        ):
             for result in self.orchestrator.download_results:
                 if (
                     getattr(result, "file_type", "") == FILE_TYPE_BOOTLOADER
@@ -675,7 +686,7 @@ class DownloadCLIIntegration:
         nightlies_enabled = save_firmware and coerce_bool(
             cfg.get("CHECK_FIRMWARE_NIGHTLIES", DEFAULT_CHECK_FIRMWARE_NIGHTLIES)
         )
-        bootloaders_enabled = save_firmware and coerce_bool(
+        bootloaders_enabled = coerce_bool(
             cfg.get("CHECK_BOOTLOADERS", DEFAULT_CHECK_BOOTLOADERS)
         )
         app_prereleases_enabled = save_apps and coerce_bool(
@@ -721,22 +732,22 @@ class DownloadCLIIntegration:
                     )
                 else:
                     log.info("Latest firmware nightly: none")
-            if bootloaders_enabled:
-                latest_bootloader = (
-                    self.orchestrator.get_latest_bootloader_tag()
-                    if self.orchestrator
-                    else None
+        if bootloaders_enabled:
+            latest_bootloader = (
+                self.orchestrator.get_latest_bootloader_tag()
+                if self.orchestrator
+                else None
+            )
+            if latest_bootloader:
+                log.info(
+                    "Latest nRF52 bootloader: %s%s",
+                    latest_bootloader,
+                    self._downloaded_age_suffix(
+                        self._local_bootloaders_dir(latest_bootloader)
+                    ),
                 )
-                if latest_bootloader:
-                    log.info(
-                        "Latest nRF52 bootloader: %s%s",
-                        latest_bootloader,
-                        self._downloaded_age_suffix(
-                            self._local_bootloaders_dir(latest_bootloader)
-                        ),
-                    )
-                else:
-                    log.info("Latest nRF52 bootloader: none")
+            else:
+                log.info("Latest nRF52 bootloader: none")
         if save_apps:
             if latest_client_app:
                 log.info(
@@ -901,6 +912,11 @@ class DownloadCLIIntegration:
                     "Firmware nightly build incomplete; tracking, latest "
                     "pointer, and cleanup deferred. No new versions downloaded."
                 )
+
+        if bootloader_incomplete and (downloaded_count > 0 or failed_downloads):
+            log.warning(
+                "Bootloader check failed or release incomplete; tracking and retention deferred."
+            )
 
         new_versions_available = bool(
             (new_firmware_versions or []) or (new_client_app_versions or [])

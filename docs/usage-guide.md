@@ -308,7 +308,7 @@ Separate from prereleases, Fetchtastic can download rolling experimental firmwar
 
 ### nRF52 Bootloader Releases
 
-With `fetchtastic download --bootloaders` (one run) or `CHECK_BOOTLOADERS: true` in the configuration (persistent, default off), Fetchtastic also fetches verified nRF52 bootloader releases from the Meshtastic-maintained nRF52_Bootloader fork for the firmware targets you already selected. Each supported target gets the `update-..._nosd.uf2` update image and the BLE DFU zip in `firmware/bootloaders/<tag>/`, both SHA-256 verified against the manifest. Only the newest tag is kept, and targets the manifest does not cover are reported and skipped — never guessed. Fetchtastic downloads bootloaders; it never flashes them, and it never modifies firmware app files. See the [Configuration Reference](configuration.md) for mapping and digest details.
+With `fetchtastic download --bootloaders` (one run) or `CHECK_BOOTLOADERS: true` in the configuration (persistent, default off), Fetchtastic also fetches verified nRF52 bootloader releases from the Meshtastic-maintained nRF52_Bootloader fork for the firmware targets you already selected. Each supported target gets the `update-..._nosd.uf2` update image and the BLE DFU zip in `firmware/bootloaders/<tag>/`, both SHA-256 verified against the manifest. Retention removes only superseded releases recorded and still verified by Fetchtastic; unrecognized files and directories are preserved. Targets the manifest does not cover are reported and skipped — never guessed. Fetchtastic downloads bootloaders; it never flashes them, and it never modifies firmware app files. See the [Configuration Reference](configuration.md) for mapping and digest details.
 
 ### Snapshot Builds
 

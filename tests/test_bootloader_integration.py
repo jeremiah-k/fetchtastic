@@ -8,6 +8,8 @@ The HTTP boundary is mocked on ``requests.Session.request``; no test touches
 the live manifest or release assets.
 """
 
+import logging
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict
 from unittest.mock import MagicMock
@@ -27,6 +29,18 @@ from fetchtastic.download.cli_integration import DownloadCLIIntegration
 from fetchtastic.download.orchestrator import DownloadOrchestrator
 
 pytestmark = [pytest.mark.unit, pytest.mark.core_downloads]
+
+
+@pytest.fixture(autouse=True)
+def capture_application_logs(caplog):
+    # The application intentionally disables propagation to the root logger.
+    logger = logging.getLogger("fetchtastic")
+    logger.addHandler(caplog.handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(caplog.handler)
+
 
 UF2_BYTES = b"bootloader-uf2-payload"
 ZIP_BYTES = b"bootloader-zip-payload"
@@ -105,6 +119,9 @@ def _mock_bootloader_http(mocker, manifest: Dict[str, Any]) -> Dict[str, bytes]:
             status_code = 200
             headers = {"Content-Length": str(len(body))}
 
+            def close(self) -> None:
+                pass
+
             def raise_for_status(self) -> None:
                 return None
 
@@ -135,7 +152,7 @@ def test_default_off_never_touches_network_or_files(tmp_path, mocker) -> None:
 
 def test_enabled_run_downloads_verifies_and_finalizes(tmp_path, mocker) -> None:
     config = make_config(tmp_path)
-    # A stale tag directory exercises keep-1 cleanup after finalization.
+    # An unrecorded directory is not owned by Fetchtastic.
     bootloaders_root = tmp_path / "downloads" / "firmware" / "bootloaders"
     (bootloaders_root / "2.5.0").mkdir(parents=True)
 
@@ -150,7 +167,7 @@ def test_enabled_run_downloads_verifies_and_finalizes(tmp_path, mocker) -> None:
     zip_path = tag_dir / "wiscore_rak4631_board_bootloader-2.6.3_s140_6.1.1.zip"
     assert uf2_path.read_bytes() == UF2_BYTES
     assert zip_path.read_bytes() == ZIP_BYTES
-    assert not (bootloaders_root / "2.5.0").exists()
+    assert (bootloaders_root / "2.5.0").is_dir()
     assert (bootloaders_root / "latest").is_symlink()
 
     bootloader_results = [
@@ -166,8 +183,9 @@ def test_enabled_run_downloads_verifies_and_finalizes(tmp_path, mocker) -> None:
     assert orchestrator.get_latest_bootloader_tag() == "2.6.3"
 
 
+@pytest.mark.parametrize("remove_verified_asset", [False, True])
 def test_failed_asset_defers_finalization_until_retry_succeeds(
-    tmp_path, mocker
+    tmp_path, mocker, remove_verified_asset
 ) -> None:
     config = make_config(tmp_path)
     manifest = make_manifest()
@@ -175,16 +193,23 @@ def test_failed_asset_defers_finalization_until_retry_succeeds(
     urls = [asset.url for target in plan.targets for asset in target.assets]
     uf2_url, zip_url = urls
 
+    retry_ready = False
+
     def failing_then_serving(method: str, url: str, **_kwargs: Any):
         if url.endswith("maintenanceUf2"):
             return SimpleNamespace(
                 status_code=200, json=lambda: manifest, raise_for_status=lambda: None
             )
-        body = UF2_BYTES if url == uf2_url else b"tampered"
+        if url == zip_url and not retry_ready:
+            raise requests.ConnectionError("temporary ZIP failure")
+        body = UF2_BYTES if url == uf2_url else ZIP_BYTES
 
         class _AssetResponse:
             status_code = 200
             headers = {"Content-Length": str(len(body))}
+
+            def close(self) -> None:
+                pass
 
             def raise_for_status(self) -> None:
                 return None
@@ -207,27 +232,16 @@ def test_failed_asset_defers_finalization_until_retry_succeeds(
     )
     assert orchestrator.cache_manager.read_json(tracking_file) is None
 
-    # Simulate the retry phase producing a verified asset for every planned
-    # URL: the post-retry reconciliation must finalize exactly once.
-    from fetchtastic.download.interfaces import DownloadResult
-
-    orchestrator.download_results = [
-        DownloadResult(
-            success=True,
-            release_tag="2.6.3",
-            file_path=uf2_url,
-            download_url=uf2_url,
-            file_type="bootloader",
-        ),
-        DownloadResult(
-            success=True,
-            release_tag="2.6.3",
-            file_path=zip_url,
-            download_url=zip_url,
-            file_type="bootloader",
-        ),
-    ]
+    if remove_verified_asset:
+        Path(orchestrator.download_results[0].file_path).unlink()
+    retry_ready = True
+    orchestrator._retry_failed_downloads()
+    assert not orchestrator.failed_downloads
     orchestrator._finalize_bootloaders_if_complete()
+    if remove_verified_asset:
+        assert orchestrator.bootloader_run_state is BootloaderRunState.INCOMPLETE
+        assert orchestrator.cache_manager.read_json(tracking_file) is None
+        return
     assert orchestrator.bootloader_run_state is BootloaderRunState.FINALIZED
     assert orchestrator.latest_bootloader_tag == "2.6.3"
     assert orchestrator.cache_manager.read_json(tracking_file)["tag"] == "2.6.3"

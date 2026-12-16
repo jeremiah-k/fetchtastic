@@ -117,6 +117,9 @@ class _FakeResponse:
         self._chunks = chunks if chunks is not None else ([content] if content else [])
         self.headers = headers or {}
 
+    def close(self) -> None:
+        pass
+
     def json(self) -> Any:
         if self._json_data is None:
             raise ValueError("no json body")
@@ -185,7 +188,7 @@ def test_validate_rejects_non_object_and_wrong_version() -> None:
         lambda m: m["otafixBleDfuByTarget"]["rak4631"].__setitem__("softDevice", ""),
         lambda m: m.__setitem__("otafixByBoardId", {"B": "not-a-dict"}),
         lambda m: m["otafixByBoardId"]["TRACKER L1"].__setitem__(
-            "targetOverrides", {"t": {"otafixBoardSlug": "s"}}
+            "targetOverrides", {"t": {"otafixBoardSlug": "s", "sha256": "bad"}}
         ),
         lambda m: m["erase"]["nrf52"]["6.1.1"].__setitem__("fileName", "a/b.uf2"),
         lambda m: m["erase"]["nrf52"]["6.1.1"].__setitem__("sha256", "xyz"),
@@ -501,24 +504,19 @@ def test_download_bootloader_asset_enforces_size_cap(tmp_path, mocker) -> None:
 
 
 def test_download_bootloader_asset_enforces_streaming_cap(tmp_path, mocker) -> None:
-    from fetchtastic.constants import MAX_BOOTLOADER_ASSET_BYTES
-
+    mocker.patch("fetchtastic.download.bootloader.MAX_BOOTLOADER_ASSET_BYTES", 4)
     downloader = make_downloader(tmp_path)
     asset = BootloaderAsset(
         name="update-x_bootloader-2.6.3_nosd.uf2",
         url="https://example.com/update.uf2",
-        sha256=digest(b"x"),
+        sha256=digest(b"12345"),
         kind="uf2",
     )
-    streaming = _FakeResponse(
-        200,
-        content=b"x",
-        chunks=[b"a" * MAX_BOOTLOADER_ASSET_BYTES, b"overflow"],
-    )
+    streaming = _FakeResponse(200, chunks=[b"1234", b"5"])
     mocker.patch("requests.Session.request", return_value=streaming)
     result = downloader.download_bootloader_asset("2.6.3", asset)
     assert not result.success
-    assert result.error_type == "validation_error"
+    assert "size cap" in (result.error_message or "")
 
 
 def test_download_bootloader_asset_network_failure_is_retryable(
@@ -678,12 +676,19 @@ def test_cleanup_superseded_bootloaders_keeps_only_current(tmp_path) -> None:
     (root / "2.5.0").mkdir()
     (root / "not-a-tag").mkdir()
     (root / "latest").symlink_to(root / "2.5.0")
-    (root / "2.5.0" / "asset.uf2").write_bytes(b"old")
+    name = "update-x_bootloader-2.5.0_nosd.uf2"
+    (root / "2.5.0" / name).write_bytes(b"old")
+    (root / "2.5.0" / ".fetchtastic-bootloader.json").write_text(
+        json.dumps({"tag": "2.5.0", "assets": {name: digest(b"old")}})
+    )
+    (root / "backup-2026").mkdir()
+    (root / "backup-2026" / "notes.txt").write_text("keep")
 
     removed = downloader.cleanup_superseded_bootloaders("2.6.3")
     assert removed == 1
     assert (root / "2.6.3").is_dir()
     assert (root / "not-a-tag").is_dir()
+    assert (root / "backup-2026" / "notes.txt").read_text() == "keep"
     assert not (root / "2.5.0").exists()
     # The stale latest pointer is removed along with its target.
     assert not (root / "latest").is_symlink()
@@ -767,3 +772,142 @@ def test_get_bootloader_manifest_rejects_non_dict_payload(tmp_path, mocker) -> N
     )
     with pytest.raises(ValueError):
         cache_manager.get_bootloader_manifest(force_refresh=True)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["firmware-seeed_wio_tracker_L1.zip", "firmware-seeed_wio_tracker_L1-ota.zip"],
+)
+def test_exact_target_wins_over_family_variants(pattern):
+    targets = ["seeed_wio_tracker_L1", "seeed_wio_tracker_L1_eink"]
+    assert match_patterns_to_targets([pattern], targets) == ([targets[0]], [])
+    assert match_patterns_to_targets(["seeed_wio_tracker_L1_"], targets) == (
+        [targets[1]],
+        [],
+    )
+
+
+def test_conflicting_alias_digests_fail_before_download():
+    raw = make_manifest()
+    raw["otafixSupportedTargets"].append("alias")
+    raw["otafixBleDfuByTarget"]["alias"] = dict(
+        raw["otafixBleDfuByTarget"]["rak4631"], sha256=SHA_B
+    )
+    with pytest.raises(BootloaderManifestError, match="conflicting digests"):
+        build_bootloader_plan(validate_bootloader_manifest(raw), ["rak4631", "alias"])
+    raw["otafixBleDfuByTarget"]["alias"]["sha256"] = SHA_A
+    assert (
+        len(
+            build_bootloader_plan(
+                validate_bootloader_manifest(raw), ["rak4631", "alias"]
+            ).targets
+        )
+        == 2
+    )
+
+
+def test_missing_digest_does_not_poison_unrelated_target():
+    raw = make_manifest()
+    del raw["otafixByBoardId"]["WisBlock-RAK4631-Board"]["sha256"]
+    plan = build_bootloader_plan(
+        validate_bootloader_manifest(raw), ["rak4631", "tracker-t1000-e"]
+    )
+    assert [t.target for t in plan.targets] == ["tracker-t1000-e"]
+    assert "missing UF2 digest" in plan.skipped[0][1]
+
+
+def test_cache_rejects_invalid_fresh_manifest_and_preserves_previous(tmp_path, mocker):
+    manager = CacheManager(cache_dir=str(tmp_path / "cache"))
+    mocker.patch(
+        "requests.Session.request",
+        side_effect=[
+            _FakeResponse(200, json_data=make_manifest()),
+            _FakeResponse(200, json_data={"invalid": True}),
+        ],
+    )
+    good = manager.get_bootloader_manifest(force_refresh=True)
+    with pytest.raises(BootloaderManifestError):
+        manager.get_bootloader_manifest(force_refresh=True)
+    assert manager.get_bootloader_manifest() == good
+
+
+def test_cache_clear_preserves_verified_tracking(tmp_path):
+    downloader = make_downloader(tmp_path)
+    assert downloader.update_bootloader_tracking("2.6.3")
+    assert downloader.cache_manager.clear_all_caches()
+    assert downloader.get_bootloader_tracking_tag() == "2.6.3"
+
+
+def test_directory_collision_is_nonretryable(tmp_path):
+    downloader = make_downloader(tmp_path)
+    root = tmp_path / "downloads" / "firmware" / "bootloaders"
+    root.mkdir(parents=True)
+    (root / "2.6.3").write_text("not a directory")
+    asset = BootloaderAsset(
+        "update-x_bootloader-2.6.3_nosd.uf2", "https://example.com/x", SHA_A, "uf2"
+    )
+    result = downloader.download_bootloader_asset("2.6.3", asset)
+    assert (
+        not result.success
+        and not result.is_retryable
+        and result.error_type == "filesystem_error"
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+def test_fifo_refused_without_hashing(tmp_path):
+    downloader = make_downloader(tmp_path)
+    asset = BootloaderAsset(
+        "update-x_bootloader-2.6.3_nosd.uf2", "https://example.com/x", SHA_A, "uf2"
+    )
+    path = downloader.get_bootloader_target_path("2.6.3", asset.name, create=True)
+    os.mkfifo(path)
+    result = downloader.download_bootloader_asset("2.6.3", asset)
+    assert not result.success and not result.is_retryable
+
+
+def test_redirects_never_read_body_and_close_before_following(tmp_path, mocker):
+    downloader = make_downloader(tmp_path)
+    body = b"asset"
+    asset = BootloaderAsset(
+        "update-x_bootloader-2.6.3_nosd.uf2",
+        "https://example.com/x",
+        digest(body),
+        "uf2",
+    )
+    redirect = _FakeResponse(302, headers={"Location": "https://cdn.example.com/x"})
+    redirect.iter_content = mocker.Mock(
+        side_effect=AssertionError("redirect body read")
+    )
+    redirect.close = mocker.Mock()
+    final = _FakeResponse(200, content=body)
+    final.close = mocker.Mock()
+
+    def request(method, url, **kwargs):
+        assert kwargs["allow_redirects"] is False
+        if url == asset.url:
+            return redirect
+        redirect.close.assert_called_once()
+        return final
+
+    mocker.patch("requests.Session.request", side_effect=request)
+    assert downloader.download_bootloader_asset("2.6.3", asset).success
+    final.close.assert_called_once()
+
+
+@pytest.mark.parametrize("extra", [True, False])
+def test_cleanup_preserves_unrecognized_or_modified_release(tmp_path, extra):
+    downloader = make_downloader(tmp_path)
+    root = tmp_path / "downloads" / "firmware" / "bootloaders" / "2.5.0"
+    root.mkdir(parents=True)
+    name = "update-x_bootloader-2.5.0_nosd.uf2"
+    (root / name).write_bytes(b"old" if extra else b"modified")
+    (root / ".fetchtastic-bootloader.json").write_text(
+        json.dumps({"tag": "2.5.0", "assets": {name: digest(b"old")}})
+    )
+    if extra:
+        (root / "notes.txt").write_text("keep")
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 0
+    assert (root / name).exists()
+    if extra:
+        assert (root / "notes.txt").read_text() == "keep"

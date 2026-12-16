@@ -409,6 +409,12 @@ class DownloadOrchestrator:
 
         if not self.bootloader_downloader.should_process_bootloaders(plan):
             logger.info("Bootloader release %s is up to date.", plan.tag)
+            if not self.bootloader_downloader.record_managed_release(plan):
+                logger.error(
+                    "Bootloader ownership record could not be persisted; maintenance deferred"
+                )
+                self.bootloader_run_state = BootloaderRunState.INCOMPLETE
+                return
             self._run_bootloader_maintenance(plan)
             self.bootloader_run_state = BootloaderRunState.MAINTENANCE
             self.latest_bootloader_tag = plan.tag
@@ -416,8 +422,12 @@ class DownloadOrchestrator:
 
         logger.info("Downloading nRF52 bootloader release %s", plan.tag)
         all_success = True
+        seen_assets: set[str] = set()
         for target_plan in plan.targets:
             for asset in target_plan.assets:
+                if asset.name in seen_assets:
+                    continue
+                seen_assets.add(asset.name)
                 result = self.bootloader_downloader.download_bootloader_asset(
                     plan.tag, asset
                 )
@@ -443,7 +453,17 @@ class DownloadOrchestrator:
         refresh the latest pointer, and run keep-1 cleanup. Only called when
         every planned asset is verified on disk.
         """
-        if not self.bootloader_downloader.update_bootloader_tracking(plan.tag):
+        if not self.bootloader_downloader.verify_plan(plan):
+            logger.warning(
+                "Bootloader release %s no longer verifies; finalization deferred",
+                plan.tag,
+            )
+            self._pending_bootloader_plan = plan
+            self.bootloader_run_state = BootloaderRunState.INCOMPLETE
+            return
+        if not self.bootloader_downloader.record_managed_release(
+            plan
+        ) or not self.bootloader_downloader.update_bootloader_tracking(plan.tag):
             logger.error(
                 "Bootloader release %s could not persist tracking; latest "
                 "pointer and cleanup deferred",

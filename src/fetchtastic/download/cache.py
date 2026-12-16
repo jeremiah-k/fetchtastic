@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 import requests  # type: ignore[import-untyped]
 
 from fetchtastic.constants import (
+    BOOTLOADER_TRACKING_JSON_FILE,
     BOOTLOADER_HTTP_MAX_RETRIES,
     BOOTLOADER_HTTP_RETRY_STATUSES,
     BOOTLOADER_MANIFEST_CACHE_EXPIRY_SECONDS,
@@ -743,16 +744,26 @@ class CacheManager:
         Transport, decode, and shape errors propagate so the orchestrator
         can mark the run check-failed instead of silently skipping.
         """
+        from .bootloader import validate_bootloader_manifest
+
         cache_file = self.get_cache_file_path("bootloader_manifest")
+        cached = self.read_json(cache_file)
+        if isinstance(cached, dict) and isinstance(cached.get("manifest"), dict):
+            try:
+                validate_bootloader_manifest(cached["manifest"].get("payload"))
+            except ValueError:
+                force_refresh = True
         captured: list[BaseException] = []
 
         def fetcher() -> Any:
             try:
-                return self._http_get_json_with_retry(
+                payload = self._http_get_json_with_retry(
                     MESHTASTIC_BOOTLOADER_MANIFEST_URL,
                     max_retries=BOOTLOADER_HTTP_MAX_RETRIES,
                     retry_statuses=BOOTLOADER_HTTP_RETRY_STATUSES,
                 )
+                validate_bootloader_manifest(payload)
+                return payload
             except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
                 captured.append(exc)
                 return []
@@ -769,12 +780,7 @@ class CacheManager:
         )
 
         if captured:
-            # Remove the [] sentinel the cache wrapper stored before
-            # propagating the real transport/decode cause, so a later cached
-            # read cannot mistake it for a valid payload.
-            cache = self.read_json(cache_file)
-            if isinstance(cache, dict) and cache.pop("manifest", None) is not None:
-                self.atomic_write_json(cache_file, cache)
+            # Empty failures are not cached; preserve the previous valid entry.
             raise captured[0]
 
         if not isinstance(result, dict):
@@ -1162,7 +1168,7 @@ class CacheManager:
 
     def clear_all_caches(self) -> bool:
         """
-        Removes all `.json` and `.tmp` files from the instance cache directory.
+        Removes cached `.json` and `.tmp` files, preserving verified bootloader tracking.
 
         Returns:
             bool: `True` if all targeted files were removed successfully or none were present, `False` if the directory could not be accessed or any removal failed.
@@ -1170,6 +1176,9 @@ class CacheManager:
         try:
             with os.scandir(self.cache_dir) as it:
                 for entry in it:
+                    # Tracking is verified local state, not fetched HTTP data.
+                    if entry.name == BOOTLOADER_TRACKING_JSON_FILE:
+                        continue
                     if entry.name.endswith((".json", ".tmp")):
                         try:
                             os.remove(entry.path)

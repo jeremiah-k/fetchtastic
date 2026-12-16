@@ -31,14 +31,17 @@ is passed.
 
 import datetime
 import fnmatch
+import hashlib
+import json
+import stat
 import os
 import re
 import tempfile
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests  # type: ignore[import-untyped]
 
@@ -49,6 +52,7 @@ from fetchtastic.constants import (
     BOOTLOADERS_DIR_NAME,
     DEFAULT_BACKOFF_FACTOR,
     DEFAULT_CHECK_BOOTLOADERS,
+    DEFAULT_CREATE_LATEST_SYMLINKS,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_REQUEST_TIMEOUT,
     FILE_TYPE_BOOTLOADER,
@@ -62,8 +66,6 @@ from .base import BaseDownloader
 from .cache import CacheManager
 from .files import (
     _is_within_base,
-    _prepare_for_redownload,
-    _safe_rmtree,
 )
 from .firmware import _resolve_extract_patterns
 from .interfaces import DownloadResult
@@ -101,6 +103,7 @@ _WILDCARD_RX = re.compile(r"[*?\[\]]")
 _KNOWN_EXTENSIONS = (
     ".factory.bin",
     ".ota.zip",
+    "-ota.zip",
     ".zip",
     ".bin",
     ".uf2",
@@ -126,7 +129,7 @@ class BootloaderRunState(Enum):
     CHECK_FAILED = "check_failed"
     #: Tracked tag already complete; retention/pointer repair only.
     MAINTENANCE = "maintenance"
-    #: Downloaded + verified + tracking/latest/cleanup persisted.
+    #: Downloaded + verified + tracking persisted; maintenance best effort.
     FINALIZED = "finalized"
     #: Attempted but not finalized; tracking/latest/cleanup deferred.
     INCOMPLETE = "incomplete"
@@ -177,7 +180,7 @@ def _require_mapping(value: Any, field: str) -> Dict[str, Any]:
 
 
 def _require_sha256(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not _SHA256_RX.match(value):
+    if not isinstance(value, str) or not _SHA256_RX.fullmatch(value):
         raise BootloaderManifestError(
             f"manifest field {field} must be a 64-character lowercase hex sha256 digest"
         )
@@ -186,7 +189,7 @@ def _require_sha256(value: Any, field: str) -> str:
 
 def _require_component(value: Any, field: str) -> str:
     text = _require_str(value, field)
-    if not _COMPONENT_RX.match(text):
+    if not _COMPONENT_RX.fullmatch(text):
         raise BootloaderManifestError(
             f"manifest field {field} contains an unsafe value: {text!r}"
         )
@@ -219,6 +222,11 @@ def _validate_base_url(value: Any) -> str:
     return text.rstrip("/")
 
 
+def _optional_sha256(value: Any, field: str) -> Optional[str]:
+    # Missing coverage is a target-level absence; malformed digests remain errors.
+    return None if value is None else _require_sha256(value, field)
+
+
 def _validate_digest_entry(value: Any, field: str) -> Dict[str, Any]:
     """Validate a {otafixBoardSlug, sha256, ...} entry and normalize it."""
     entry = _require_mapping(value, field)
@@ -226,7 +234,7 @@ def _validate_digest_entry(value: Any, field: str) -> Dict[str, Any]:
         "slug": _require_component(
             entry.get("otafixBoardSlug"), f"{field}.otafixBoardSlug"
         ),
-        "sha256": _require_sha256(entry.get("sha256"), f"{field}.sha256"),
+        "sha256": _optional_sha256(entry.get("sha256"), f"{field}.sha256"),
     }
     # Known optional descriptive fields are type-checked when present;
     # unrecognized keys are tolerated so upstream can extend the manifest.
@@ -246,7 +254,7 @@ def _validate_digest_entry(value: Any, field: str) -> Dict[str, Any]:
     overrides_raw = entry.get("targetOverrides")
     if overrides_raw is not None:
         overrides_map = _require_mapping(overrides_raw, f"{field}.targetOverrides")
-        overrides: Dict[str, Dict[str, str]] = {}
+        overrides: Dict[str, Dict[str, Optional[str]]] = {}
         for override_target, override_entry in overrides_map.items():
             override_target = _require_component(
                 override_target, f"{field}.targetOverrides key"
@@ -260,7 +268,7 @@ def _validate_digest_entry(value: Any, field: str) -> Dict[str, Any]:
                     ),
                     f"{field}.targetOverrides[{override_target}].otafixBoardSlug",
                 ),
-                "sha256": _require_sha256(
+                "sha256": _optional_sha256(
                     (
                         override_entry.get("sha256")
                         if isinstance(override_entry, dict)
@@ -291,7 +299,7 @@ def _validate_erase_value(value: Any, field: str) -> None:
         raise BootloaderManifestError(f"manifest field {field} must be an object")
     file_name = value.get("fileName")
     if file_name is not None and (
-        not isinstance(file_name, str) or not _COMPONENT_RX.match(file_name)
+        not isinstance(file_name, str) or not _COMPONENT_RX.fullmatch(file_name)
     ):
         raise BootloaderManifestError(
             f"manifest field {field}.fileName is not a safe file name"
@@ -318,13 +326,13 @@ def validate_bootloader_manifest(raw: Any) -> Dict[str, Any]:
         raise BootloaderManifestError("bootloader manifest must be a JSON object")
 
     version = raw.get("manifestVersion")
-    if version != 1:
+    if type(version) is not int or version != 1:
         raise BootloaderManifestError(
             f"unsupported bootloader manifestVersion: {version!r}"
         )
 
     tag = _require_str(raw.get("otafixReleaseTag"), "otafixReleaseTag")
-    if not _TAG_RX.match(tag):
+    if not _TAG_RX.fullmatch(tag):
         raise BootloaderManifestError(f"unsafe bootloader release tag: {tag!r}")
 
     base_url = _validate_base_url(raw.get("otafixBase"))
@@ -392,7 +400,7 @@ def _strip_pattern_to_token(pattern: str) -> str:
                 token = token[: -len(extension)]
                 changed = True
                 break
-    return token.rstrip("-_")
+    return token.rstrip("-")
 
 
 def match_patterns_to_targets(
@@ -422,6 +430,16 @@ def match_patterns_to_targets(
             for target in supported_targets
             if _pattern_matches_target(pattern, target)
         }
+        if not _WILDCARD_RX.search(pattern) and not _strip_pattern_to_token(
+            pattern
+        ).endswith("_"):
+            exact = {
+                t
+                for t in supported_targets
+                if t.lower() == _strip_pattern_to_token(pattern)
+            }
+            if exact:
+                hits = exact
         if not hits:
             skipped.append((pattern, "matches no manifest target"))
         elif len(hits) > 1:
@@ -448,6 +466,8 @@ def _pattern_matches_target(pattern: str, target: str) -> bool:
     token = _strip_pattern_to_token(pattern)
     if not token:
         return False
+    if token.endswith("_"):
+        return lowered_target.startswith(token) and len(lowered_target) > len(token)
     if lowered_target == token:
         return True
     return lowered_target.startswith(
@@ -472,6 +492,8 @@ def resolve_uf2_digest(
     digests: set[str] = set()
     for entry in manifest["by_board_id"].values():
         if entry["slug"] == slug:
+            if entry["sha256"] is None:
+                return None, f"missing UF2 digest for slug {slug!r}"
             digests.add(entry["sha256"])
         overrides = entry.get("overrides") or {}
         if target in overrides:
@@ -482,6 +504,8 @@ def resolve_uf2_digest(
                     f"manifest targetOverrides map {target} to slug "
                     f"{override['slug']!r}, not {slug!r}",
                 )
+            if override["sha256"] is None:
+                return None, f"missing UF2 override digest for {target!r}"
             digests.add(override["sha256"])
     if not digests:
         return (
@@ -530,6 +554,9 @@ def build_bootloader_plan(
                 (target, "manifest supplies no BLE DFU entry for this target")
             )
             continue
+        if ble_entry["sha256"] is None:
+            skipped.append((target, "missing BLE DFU digest"))
+            continue
         slug = ble_entry["slug"]
         softdevice = ble_entry["softdevice"]
         uf2_digest, reason = resolve_uf2_digest(manifest, target, slug)
@@ -538,8 +565,8 @@ def build_bootloader_plan(
             continue
         uf2_name = f"update-{slug}_bootloader-{tag}_nosd.uf2"
         zip_name = f"{slug}_bootloader-{tag}_s140_{softdevice}.zip"
-        uf2_match = _UF2_NAME_RX.match(uf2_name)
-        zip_match = _ZIP_NAME_RX.match(zip_name)
+        uf2_match = _UF2_NAME_RX.fullmatch(uf2_name)
+        zip_match = _ZIP_NAME_RX.fullmatch(zip_name)
         if uf2_match is None or uf2_match.group("slug") != slug:
             skipped.append((target, f"constructed UF2 name is unsafe: {uf2_name!r}"))
             continue
@@ -569,6 +596,16 @@ def build_bootloader_plan(
             )
         )
 
+    by_name: dict[str, set[str]] = {}
+    for target_plan in targets:
+        for asset in target_plan.assets:
+            by_name.setdefault(asset.name, set()).add(asset.sha256)
+    conflicts = {name for name, digests in by_name.items() if len(digests) > 1}
+    if conflicts:
+        raise BootloaderManifestError(
+            "conflicting digests for bootloader assets: " + ", ".join(sorted(conflicts))
+        )
+
     return BootloaderPlan(
         tag=tag,
         base_url=base_url,
@@ -577,12 +614,55 @@ def build_bootloader_plan(
     )
 
 
+class _BoundedAssetSession(requests.Session):
+    """Do not let Requests consume redirects while preparing Response.next."""
+
+    def resolve_redirects(self, resp: Any, req: Any, **kwargs: Any) -> Iterator[Any]:
+        return iter(())
+
+
+def _verified_asset(path: str, digest: str) -> bool:
+    """Hash only bounded regular files; refuse links and blocking special files."""
+    fd = None
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        fd = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0),
+        )
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BOOTLOADER_ASSET_BYTES:
+            return False
+        hasher = hashlib.sha256()
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            remaining = MAX_BOOTLOADER_ASSET_BYTES
+            while chunk := stream.read(DEFAULT_CHUNK_SIZE):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    return False
+                hasher.update(chunk)
+        return hasher.hexdigest() == digest
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+_MANAGED_MARKER = ".fetchtastic-bootloader.json"
+
+
 class BootloaderDownloader(BaseDownloader):
     """
     Downloads and maintains verified nRF52 bootloader releases.
 
     Storage layout: ``firmware/bootloaders/<tag>/<asset>`` with a keep-1
-    retention policy (only the tracked tag survives cleanup), a ``latest``
+    retention policy for exclusively managed releases, a ``latest``
     pointer inside ``bootloaders/``, and release tracking in the shared
     cache directory.
     """
@@ -655,10 +735,14 @@ class BootloaderDownloader(BaseDownloader):
         resolved tag directory must stay contained in the bootloaders root.
         Raises ``ValueError`` on any violation.
         """
-        if not isinstance(tag, str) or not _TAG_RX.match(tag):
+        if not isinstance(tag, str) or not _TAG_RX.fullmatch(tag):
             raise ValueError(f"Unsafe bootloader release tag: {tag!r}")
         safe_name = self._sanitize_required(name, "bootloader asset name")
-        if safe_name != os.path.basename(safe_name) or safe_name in ("", ".", ".."):
+        if (
+            safe_name != name
+            or safe_name != os.path.basename(safe_name)
+            or safe_name in ("", ".", "..")
+        ):
             raise ValueError(
                 f"Unsafe bootloader asset name (multi-component): {name!r}"
             )
@@ -735,58 +819,78 @@ class BootloaderDownloader(BaseDownloader):
     # ------------------------------------------------------------------
 
     def _download_bounded(self, url: str, temp_path: str) -> int:
-        """
-        Stream ``url`` into ``temp_path`` with retries and a hard size cap.
-
-        Raises ``requests.RequestException`` on transport/HTTP failure after
-        the retry budget is exhausted and ``ValueError`` when the response
-        exceeds MAX_BOOTLOADER_ASSET_BYTES. Returns the number of bytes
-        written. Partial data is truncated away on retry and the caller owns
-        temp-file cleanup on failure.
-        """
-        attempt = 0
+        """Stream a bounded asset, closing every redirect and retry response."""
         delay = DEFAULT_BACKOFF_FACTOR
-        while True:
-            written = 0
-            with requests.Session() as session:
-                response = session.request(
-                    "GET", url, timeout=DEFAULT_REQUEST_TIMEOUT, stream=True
-                )
-                if (
-                    response.status_code in BOOTLOADER_HTTP_RETRY_STATUSES
-                    and attempt < BOOTLOADER_HTTP_MAX_RETRIES
-                ):
-                    attempt += 1
-                    time.sleep(delay)
-                    delay *= 2
-                    # Retried attempts reopen the temp file in "wb" mode,
-                    # truncating any partial data from the failed attempt.
-                    continue
-                if response.status_code >= 400:
-                    response.raise_for_status()
-                declared = response.headers.get("Content-Length")
-                if declared is not None:
+        with _BoundedAssetSession() as session:
+            for attempt in range(BOOTLOADER_HTTP_MAX_RETRIES + 1):
+                current_url = url
+                for _ in range(11):
+                    parts = urlsplit(current_url)
+                    if (
+                        parts.scheme != "https"
+                        or not parts.hostname
+                        or parts.username is not None
+                        or parts.password is not None
+                    ):
+                        raise ValueError("unsafe bootloader asset URL")
+                    response = session.request(
+                        "GET",
+                        current_url,
+                        timeout=DEFAULT_REQUEST_TIMEOUT,
+                        stream=True,
+                        allow_redirects=False,
+                    )
                     try:
-                        declared_bytes = int(declared)
-                    except ValueError:
-                        logger.debug("Ignoring unparsable Content-Length %r", declared)
-                    else:
-                        if declared_bytes > MAX_BOOTLOADER_ASSET_BYTES:
-                            raise ValueError(
-                                "bootloader asset exceeds the size cap: "
-                                f"{declared_bytes} bytes"
-                            )
-                with open(temp_path, "wb") as temp_file:
-                    for chunk in response.iter_content(chunk_size=DEFAULT_CHUNK_SIZE):
-                        if not chunk:
+                        if response.status_code in (301, 302, 303, 307, 308):
+                            location = response.headers.get("Location")
+                            if not location:
+                                raise ValueError("bootloader redirect missing Location")
+                            current_url = urljoin(current_url, location)
                             continue
-                        written += len(chunk)
-                        if written > MAX_BOOTLOADER_ASSET_BYTES:
+                        if (
+                            response.status_code in BOOTLOADER_HTTP_RETRY_STATUSES
+                            and attempt < BOOTLOADER_HTTP_MAX_RETRIES
+                        ):
+                            break
+                        if response.status_code != 200:
+                            response.raise_for_status()
                             raise ValueError(
-                                "bootloader asset exceeded the size cap while streaming"
+                                f"unexpected bootloader HTTP status {response.status_code}"
                             )
-                        temp_file.write(chunk)
-                return written
+                        declared = response.headers.get("Content-Length")
+                        if declared is not None:
+                            try:
+                                declared_bytes = int(declared)
+                            except ValueError:
+                                logger.debug(
+                                    "Ignoring unparsable Content-Length %r", declared
+                                )
+                            else:
+                                if declared_bytes > MAX_BOOTLOADER_ASSET_BYTES:
+                                    raise ValueError(
+                                        "bootloader asset exceeds the size cap"
+                                    )
+                        written = 0
+                        with open(temp_path, "wb") as temp_file:
+                            for chunk in response.iter_content(
+                                chunk_size=DEFAULT_CHUNK_SIZE
+                            ):
+                                if not chunk:
+                                    continue
+                                written += len(chunk)
+                                if written > MAX_BOOTLOADER_ASSET_BYTES:
+                                    raise ValueError(
+                                        "bootloader asset exceeded the size cap while streaming"
+                                    )
+                                temp_file.write(chunk)
+                        return written
+                    finally:
+                        response.close()
+                else:
+                    raise ValueError("too many bootloader asset redirects")
+                time.sleep(delay)
+                delay *= 2
+        raise RuntimeError("bootloader retry loop exhausted")
 
     def download_bootloader_asset(
         self, tag: str, asset: BootloaderAsset
@@ -804,7 +908,7 @@ class BootloaderDownloader(BaseDownloader):
         """
         try:
             target_path = self._resolve_bootloader_target(tag, asset.name, create=True)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             logger.error("Unsafe bootloader path for %s: %s", asset.name, exc)
             return self.create_download_result(
                 success=False,
@@ -814,7 +918,11 @@ class BootloaderDownloader(BaseDownloader):
                 download_url=asset.url,
                 file_type=FILE_TYPE_BOOTLOADER,
                 is_retryable=False,
-                error_type="validation_error",
+                error_type=(
+                    "filesystem_error"
+                    if isinstance(exc, OSError)
+                    else "validation_error"
+                ),
             )
 
         # Reject any pre-existing symlink target before touching it: unlink
@@ -840,7 +948,18 @@ class BootloaderDownloader(BaseDownloader):
             )
 
         if os.path.exists(target_path):
-            if self.file_operations.verify_file_hash(target_path, asset.sha256):
+            if not os.path.isfile(target_path):
+                return self.create_download_result(
+                    success=False,
+                    release_tag=tag,
+                    file_path=target_path,
+                    download_url=asset.url,
+                    file_type=FILE_TYPE_BOOTLOADER,
+                    error_message="bootloader target is not a regular file",
+                    error_type="filesystem_error",
+                    is_retryable=False,
+                )
+            if _verified_asset(target_path, asset.sha256):
                 logger.debug(
                     "Bootloader asset already present and verified: %s", asset.name
                 )
@@ -857,7 +976,7 @@ class BootloaderDownloader(BaseDownloader):
                 "Existing bootloader asset %s failed digest verification; re-downloading",
                 asset.name,
             )
-            _prepare_for_redownload(target_path)
+            # Retain existing bytes until a verified replacement is ready.
 
         temp_path = ""
         try:
@@ -908,7 +1027,7 @@ class BootloaderDownloader(BaseDownloader):
                 error_details={"sha256": asset.sha256},
             )
 
-        if not self.file_operations.verify_file_hash(temp_path, asset.sha256):
+        if not _verified_asset(temp_path, asset.sha256):
             self._remove_temp(temp_path)
             logger.error(
                 "Bootloader asset %s failed SHA-256 verification; removed", asset.name
@@ -978,7 +1097,7 @@ class BootloaderDownloader(BaseDownloader):
         file_path = failed_result.file_path
         details = failed_result.error_details or {}
         sha256 = details.get("sha256")
-        if not isinstance(sha256, str) or not _SHA256_RX.match(sha256):
+        if not isinstance(sha256, str) or not _SHA256_RX.fullmatch(sha256):
             result = self.create_download_result(
                 success=False,
                 release_tag=tag,
@@ -1063,7 +1182,7 @@ class BootloaderDownloader(BaseDownloader):
         if not isinstance(data, dict):
             return None
         tracked = data.get("tag")
-        if not isinstance(tracked, str) or not _TAG_RX.match(tracked):
+        if not isinstance(tracked, str) or not _TAG_RX.fullmatch(tracked):
             return None
         return tracked
 
@@ -1074,23 +1193,88 @@ class BootloaderDownloader(BaseDownloader):
         """
         if not plan.tag or plan.tag != self.get_bootloader_tracking_tag():
             return True
+        return not self.verify_plan(plan)
+
+    def verify_plan(self, plan: BootloaderPlan) -> bool:
+        if not plan.targets:
+            return False
         for target_plan in plan.targets:
             for asset in target_plan.assets:
                 try:
                     target_path = self._resolve_bootloader_target(
                         plan.tag, asset.name, create=False
                     )
-                except ValueError:
+                except (OSError, ValueError):
+                    return False
+                if not _verified_asset(target_path, asset.sha256):
+                    return False
+        return True
+
+    def record_managed_release(self, plan: BootloaderPlan) -> bool:
+        """Record verified assets; retention never claims arbitrary directories."""
+        try:
+            marker = self._resolve_bootloader_target(
+                plan.tag, _MANAGED_MARKER, create=False
+            )
+            assets = {
+                asset.name: asset.sha256
+                for target in plan.targets
+                for asset in target.assets
+            }
+            existing = self._managed_assets(os.path.dirname(marker), plan.tag)
+            if existing is not None:
+                assets = {**existing, **assets}
+                if existing == assets:
                     return True
-                if not os.path.isfile(target_path):
-                    return True
-                if not self.file_operations.verify_file_hash(target_path, asset.sha256):
-                    return True
-        return False
+            return self.cache_manager.atomic_write_json(
+                marker, {"tag": plan.tag, "assets": assets}
+            )
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _managed_assets(path: str, tag: str) -> Optional[Dict[str, str]]:
+        """Only remove directories consisting exclusively of recorded assets."""
+        try:
+            marker = os.path.join(path, _MANAGED_MARKER)
+            if not stat.S_ISREG(os.lstat(marker).st_mode):
+                return None
+            fd = os.open(
+                marker,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+            )
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return None
+                payload = stream.read((1 << 20) + 1)
+            if len(payload) > 1 << 20:
+                return None
+            record = json.loads(payload)
+            if not isinstance(record, dict) or record.get("tag") != tag:
+                return None
+            assets = record.get("assets")
+            if not isinstance(assets, dict) or not assets:
+                return None
+            for name, digest in assets.items():
+                match = _UF2_NAME_RX.fullmatch(name) or _ZIP_NAME_RX.fullmatch(name)
+                if (
+                    match is None
+                    or match.group("tag") != tag
+                    or not isinstance(digest, str)
+                    or not _SHA256_RX.fullmatch(digest)
+                ):
+                    return None
+                if not _verified_asset(os.path.join(path, name), digest):
+                    return None
+            return assets
+        except (OSError, ValueError, TypeError):
+            return None
 
     def update_bootloader_tracking(self, tag: str) -> bool:
         """Persist the release tag to tracking. Call only after all assets verified."""
-        if not tag or not _TAG_RX.match(tag):
+        if not tag or not _TAG_RX.fullmatch(tag):
             return False
         return self.cache_manager.atomic_write_json(
             self._tracking_path(),
@@ -1106,12 +1290,12 @@ class BootloaderDownloader(BaseDownloader):
 
     def cleanup_superseded_bootloaders(self, current_tag: str) -> int:
         """
-        Keep-1 retention: remove every ``bootloaders/<tag>`` directory other
-        than ``current_tag``.
+        Keep-1 retention: remove verified, recorded superseded releases only.
+        Leave unmarked directories and releases containing other files alone.
 
         Safety: symlinked managed ancestors abort the cleanup, only
-        tag-shaped child directories are considered, removal goes through
-        ``_safe_rmtree`` (never follows entry symlinks), and an invalid or
+        tag-shaped child directories are considered, only recorded files
+        are unlinked (never recursively delete a directory), and an invalid or
         dangling ``latest`` pointer is removed. Returns the count removed.
         """
         root = self.bootloaders_root
@@ -1143,10 +1327,26 @@ class BootloaderDownloader(BaseDownloader):
                 continue
             if entry.name == current_tag or entry.name == "latest":
                 continue
-            if not _TAG_RX.match(entry.name):
+            if not _TAG_RX.fullmatch(entry.name):
                 continue
-            if _safe_rmtree(entry.path, root, entry.name):
-                removed += 1
+            assets = self._managed_assets(entry.path, entry.name)
+            if assets is None:
+                continue
+            try:
+                if set(os.listdir(entry.path)) != set(assets) | {_MANAGED_MARKER}:
+                    continue
+                for name in assets:
+                    os.unlink(os.path.join(entry.path, name))
+                os.unlink(os.path.join(entry.path, _MANAGED_MARKER))
+                os.rmdir(entry.path)
+            except OSError as exc:
+                logger.warning(
+                    "Could not remove superseded bootloader release %s: %s",
+                    entry.name,
+                    exc,
+                )
+                continue
+            removed += 1
         # A latest pointer that survived cleanup must not dangle: remove it
         # when its recorded tag directory is gone (a following finalize or
         # maintenance pass recreates it for the current tag).
@@ -1166,4 +1366,9 @@ class BootloaderDownloader(BaseDownloader):
 
     def update_latest_pointer_for_bootloaders(self, tag: str) -> bool:
         """Best-effort ``latest`` pointer update inside ``bootloaders/``."""
+        if not coerce_bool(
+            self.config.get("CREATE_LATEST_SYMLINKS", DEFAULT_CREATE_LATEST_SYMLINKS),
+            DEFAULT_CREATE_LATEST_SYMLINKS,
+        ):
+            return False
         return update_latest_pointer(self.bootloaders_root, tag)
