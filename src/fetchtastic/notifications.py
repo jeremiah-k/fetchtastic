@@ -73,6 +73,7 @@ def send_download_completion_notification(
     downloaded_client_app_prereleases: Optional[List[str]] = None,
     downloaded_app_snapshots: Optional[List[str]] = None,
     downloaded_firmware_nightlies: Optional[List[str]] = None,
+    downloaded_bootloaders: Optional[List[str]] = None,
 ) -> None:
     """
     Send notification when downloads are completed successfully.
@@ -85,6 +86,7 @@ def send_download_completion_notification(
         downloaded_client_app_prereleases (Optional[List[str]]): List of client app prerelease versions that were downloaded.
         downloaded_app_snapshots (Optional[List[str]]): List of snapshot debug build versionCodes that were downloaded.
         downloaded_firmware_nightlies (Optional[List[str]]): List of firmware nightly build identifiers that were downloaded.
+        downloaded_bootloaders (Optional[List[str]]): List of bootloader release tags that were downloaded.
 
     Side effects:
         - Sends notification to configured NTFY server/topic if downloads occurred.
@@ -96,6 +98,7 @@ def send_download_completion_notification(
     downloaded_client_app_prereleases = downloaded_client_app_prereleases or []
     downloaded_app_snapshots = downloaded_app_snapshots or []
     downloaded_firmware_nightlies = downloaded_firmware_nightlies or []
+    downloaded_bootloaders = _dedupe_preserving_order(downloaded_bootloaders or [])
     downloaded_client_apps = _dedupe_preserving_order(downloaded_client_apps)
     downloaded_client_app_prereleases = _dedupe_preserving_order(
         downloaded_client_app_prereleases
@@ -108,6 +111,7 @@ def send_download_completion_notification(
         and not downloaded_client_app_prereleases
         and not downloaded_app_snapshots
         and not downloaded_firmware_nightlies
+        and not downloaded_bootloaders
     ):
         return  # No downloads, no notification needed
 
@@ -146,6 +150,13 @@ def send_download_completion_notification(
         message = (
             "Downloaded firmware nightly builds: "
             f"{', '.join(downloaded_firmware_nightlies)}"
+        )
+        notification_messages.append(message)
+
+    if downloaded_bootloaders:
+        message = (
+            "Downloaded nRF52 bootloader releases: "
+            f"{', '.join(downloaded_bootloaders)}"
         )
         notification_messages.append(message)
 

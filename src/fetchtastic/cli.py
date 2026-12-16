@@ -236,6 +236,11 @@ def _handle_download_subcommand(
         _perform_cache_clear(integration, config)
         return
 
+    # One-shot opt-in for the nRF52 bootloader source. Persisted opt-in is
+    # the CHECK_BOOTLOADERS config key; the flag only affects this run.
+    if getattr(args, "bootloaders", False):
+        config["CHECK_BOOTLOADERS"] = True
+
     start_time = time.time()
     report = integration.main(config=config, force_refresh=args.force_download)
     integration.log_download_results_summary(
@@ -301,6 +306,15 @@ def main() -> None:
         "--clear-cache",
         action="store_true",
         help="Clear cached API data and exit without running downloads",
+    )
+    download_parser.add_argument(
+        "--bootloaders",
+        dest="bootloaders",
+        action="store_true",
+        help="Also check for and download nRF52 bootloader releases for the "
+        "selected firmware targets (opt-in; stored under "
+        "firmware/bootloaders/). Persist the behavior by setting "
+        "CHECK_BOOTLOADERS: true in fetchtastic.yaml.",
     )
 
     # Command to display NTFY topic

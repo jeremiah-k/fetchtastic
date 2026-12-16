@@ -16,6 +16,10 @@ from urllib.parse import urlencode
 import requests  # type: ignore[import-untyped]
 
 from fetchtastic.constants import (
+    BOOTLOADER_HTTP_MAX_RETRIES,
+    BOOTLOADER_HTTP_RETRY_STATUSES,
+    BOOTLOADER_MANIFEST_CACHE_EXPIRY_SECONDS,
+    BOOTLOADER_TRACKING_JSON_FILE,
     COMMIT_TIMESTAMP_CACHE_EXPIRY_HOURS,
     DEFAULT_BACKOFF_FACTOR,
     DEFAULT_REQUEST_TIMEOUT,
@@ -28,6 +32,7 @@ from fetchtastic.constants import (
     GITHUB_API_TIMEOUT,
     GITHUB_RELEASES_CACHE_SCHEMA_VERSION,
     HTTP_STATUS_ERROR_THRESHOLD,
+    MESHTASTIC_BOOTLOADER_MANIFEST_URL,
     MESHTASTIC_GITHUB_IO_CONTENTS_URL,
     RELEASES_CACHE_EXPIRY_HOURS,
 )
@@ -725,6 +730,66 @@ class CacheManager:
             )
         return result
 
+    def get_bootloader_manifest(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """
+        Fetch and TTL-cache the nRF52 bootloader maintenance manifest.
+
+        The manifest lives at ``MESHTASTIC_BOOTLOADER_MANIFEST_URL`` and
+        changes only when upstream publishes a bootloader release, so a
+        short TTL (``BOOTLOADER_MANIFEST_CACHE_EXPIRY_SECONDS``) keeps
+        routine reruns on one small cached JSON document. A 404 is NOT
+        short-circuited here: unlike the rolling nightly bucket, an absent
+        maintenance manifest means the source itself is broken, and the
+        caller must treat the resulting empty payload as a failed check.
+        Transport, decode, and shape errors propagate so the orchestrator
+        can mark the run check-failed instead of silently skipping.
+        """
+        from .bootloader import validate_bootloader_manifest
+
+        cache_file = self.get_cache_file_path("bootloader_manifest")
+        cached = self.read_json(cache_file)
+        if isinstance(cached, dict) and isinstance(cached.get("manifest"), dict):
+            try:
+                validate_bootloader_manifest(cached["manifest"].get("payload"))
+            except ValueError:
+                force_refresh = True
+        captured: list[BaseException] = []
+
+        def fetcher() -> Any:
+            try:
+                payload = self._http_get_json_with_retry(
+                    MESHTASTIC_BOOTLOADER_MANIFEST_URL,
+                    max_retries=BOOTLOADER_HTTP_MAX_RETRIES,
+                    retry_statuses=BOOTLOADER_HTTP_RETRY_STATUSES,
+                )
+                validate_bootloader_manifest(payload)
+                return payload
+            except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+                captured.append(exc)
+                return []
+
+        result = self._get_cached_github_data(
+            cache_key="manifest",
+            cache_file=cache_file,
+            data_field_name="payload",
+            fetcher_func=fetcher,
+            force_refresh=force_refresh,
+            cache_expiry_seconds=BOOTLOADER_MANIFEST_CACHE_EXPIRY_SECONDS,
+            path_description="bootloader maintenance manifest",
+            cache_empty_results=False,
+        )
+
+        if captured:
+            # Empty failures are not cached; preserve the previous valid entry.
+            raise captured[0]
+
+        if not isinstance(result, dict):
+            raise ValueError(
+                "Unexpected non-dict bootloader manifest payload: "
+                f"{type(result).__name__}"
+            )
+        return result
+
     @staticmethod
     def _http_get_json_with_retry(
         url: str,
@@ -1103,7 +1168,7 @@ class CacheManager:
 
     def clear_all_caches(self) -> bool:
         """
-        Removes all `.json` and `.tmp` files from the instance cache directory.
+        Removes cached `.json` and `.tmp` files, preserving verified bootloader tracking.
 
         Returns:
             bool: `True` if all targeted files were removed successfully or none were present, `False` if the directory could not be accessed or any removal failed.
@@ -1111,6 +1176,9 @@ class CacheManager:
         try:
             with os.scandir(self.cache_dir) as it:
                 for entry in it:
+                    # Tracking is verified local state, not fetched HTTP data.
+                    if entry.name == BOOTLOADER_TRACKING_JSON_FILE:
+                        continue
                     if entry.name.endswith((".json", ".tmp")):
                         try:
                             os.remove(entry.path)

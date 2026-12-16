@@ -812,6 +812,10 @@ def _disable_asset_downloads(
         config["CHECK_PRERELEASES"] = False
         config["SELECTED_PRERELEASE_ASSETS"] = []
         config["CHECK_FIRMWARE_NIGHTLIES"] = False
+        # Bootloader target mapping derives from the firmware file selection;
+        # with no selection there is nothing to map, so the opt-in bootloader
+        # source is disabled alongside the other firmware-derived sources.
+        config["CHECK_BOOTLOADERS"] = False
     else:
         config["CHECK_APP_PRERELEASES"] = False
     return config, False
@@ -920,6 +924,7 @@ def _setup_downloads(
         config["CHECK_PRERELEASES"] = False
         config["SELECTED_PRERELEASE_ASSETS"] = []
         config["CHECK_FIRMWARE_NIGHTLIES"] = False
+        config["CHECK_BOOTLOADERS"] = False
     if save_client_apps_was_enabled and not save_client_apps:
         _clear_client_app_flags(config)
 
