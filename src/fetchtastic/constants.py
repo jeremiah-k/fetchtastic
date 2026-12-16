@@ -94,6 +94,26 @@ FIRMWARE_NIGHTLY_TARGET_MANIFEST_CACHE_EXPIRY_SECONDS = 24 * 60 * 60  # 24 hours
 # treats them like any other nightly asset; the selector's pattern gate keeps
 # them out of the selection when EXTRACT_PATTERNS doesn't include ``device-``.
 # Only the shell variants are chmodded executable; .bat files never are.
+
+# nRF52 bootloader source: the Meshtastic-maintained nRF52_Bootloader fork.
+# A single manifest at api.meshtastic.org describes the current bootloader
+# release (tag, asset base URL, per-target BLE DFU entries, per-board-ID UF2
+# digests). Fetchtastic consumes it only when explicitly opted in via
+# CHECK_BOOTLOADERS (default False) or `fetchtastic download --bootloaders`.
+MESHTASTIC_BOOTLOADER_MANIFEST_URL = (
+    "https://api.meshtastic.org/resource/maintenanceUf2"
+)
+# The manifest changes only when upstream publishes a new bootloader release.
+# A 10-minute TTL matches the releases API cache so routine reruns re-read one
+# small JSON document at most, and --force-download bypasses it.
+BOOTLOADER_MANIFEST_CACHE_EXPIRY_SECONDS = 10 * 60
+# Release assets are tens-to-hundreds of KB; a generous cap aborts runaway or
+# hijacked downloads instead of writing unbounded data to disk.
+MAX_BOOTLOADER_ASSET_BYTES = 32 * 1024 * 1024
+# Download retries for bootloader manifest and asset fetches.
+BOOTLOADER_HTTP_MAX_RETRIES = 2
+BOOTLOADER_HTTP_RETRY_STATUSES = (429, 500, 502, 503, 504)
+BOOTLOADERS_DIR_NAME = "bootloaders"
 FIRMWARE_NIGHTLY_HELPER_BASE_URL = (
     "https://raw.githubusercontent.com/meshtastic/firmware"
 )
@@ -118,6 +138,7 @@ LATEST_FIRMWARE_PRERELEASE_JSON_FILE = "latest_firmware_prerelease.json"
 LATEST_FIRMWARE_NIGHTLY_JSON_FILE = "latest_firmware_nightly.json"
 FIRMWARE_NIGHTLY_MISSING_MANIFESTS_JSON_FILE = "firmware_nightly_missing_manifests.json"
 LATEST_FIRMWARE_RELEASE_JSON_FILE = "latest_firmware_release.json"
+BOOTLOADER_TRACKING_JSON_FILE = "bootloader_tracking.json"
 LATEST_DESKTOP_RELEASE_JSON_FILE = "latest_desktop_release.json"
 LATEST_DESKTOP_PRERELEASE_JSON_FILE = "latest_desktop_prerelease.json"
 LATEST_CLIENT_APP_RELEASE_JSON_FILE = "latest_client_app_release.json"
@@ -158,6 +179,9 @@ DEFAULT_APP_SNAPSHOT_VERSIONS_TO_KEEP = 1
 DEFAULT_CHECK_FIRMWARE_NIGHTLIES = False
 DEFAULT_NOTIFY_ON_FIRMWARE_NIGHTLIES = False
 DEFAULT_FIRMWARE_NIGHTLY_VERSIONS_TO_KEEP = 1
+# Opt-in nRF52 bootloader defaults: disabled, non-notifying, keep latest tag only.
+DEFAULT_CHECK_BOOTLOADERS = False
+DEFAULT_NOTIFY_ON_BOOTLOADERS = False
 DEFAULT_DESKTOP_VERSIONS_TO_KEEP = 2
 DEFAULT_ADD_CHANNEL_SUFFIXES_TO_DIRECTORIES = True
 DEFAULT_PRESERVE_LEGACY_FIRMWARE_BASE_DIRS = True
@@ -331,6 +355,11 @@ FILE_TYPE_FIRMWARE_MANIFEST = "firmware_manifest"
 # FILE_TYPE_APP_SNAPSHOT precedent: a standalone type handled by a dedicated
 # path rather than the generic firmware-summary bucket.
 FILE_TYPE_FIRMWARE_NIGHTLY = "firmware_nightly"
+# nRF52 bootloader assets. Deliberately NOT a member of FIRMWARE_FILE_TYPES:
+# bootloaders are an opt-in, non-firmware source reported like app snapshots
+# (dedicated summary path, notifications off by default), and bootloader files
+# must never be counted or flashed as firmware app images.
+FILE_TYPE_BOOTLOADER = "bootloader"
 FILE_TYPE_DESKTOP = "desktop"
 FILE_TYPE_DESKTOP_PRERELEASE = "desktop_prerelease"
 FILE_TYPE_REPOSITORY = "repository"

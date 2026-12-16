@@ -31,16 +31,20 @@ from fetchtastic.constants import (
     APP_DIR_NAME,
     APP_PRERELEASES_DIR_NAME,
     APP_SNAPSHOTS_DIR_NAME,
+    BOOTLOADERS_DIR_NAME,
     CLIENT_APP_FILE_TYPES,
     DEFAULT_CHECK_APP_PRERELEASES,
     DEFAULT_CHECK_APP_SNAPSHOTS,
+    DEFAULT_CHECK_BOOTLOADERS,
     DEFAULT_CHECK_FIRMWARE_NIGHTLIES,
+    DEFAULT_NOTIFY_ON_BOOTLOADERS,
     DEFAULT_NOTIFY_ON_FIRMWARE_NIGHTLIES,
     DEFAULT_NOTIFY_ON_SNAPSHOTS,
     DESKTOP_FILE_TYPES,
     FILE_TYPE_ANDROID,
     FILE_TYPE_ANDROID_PRERELEASE,
     FILE_TYPE_APP_SNAPSHOT,
+    FILE_TYPE_BOOTLOADER,
     FILE_TYPE_CLIENT_APP,
     FILE_TYPE_CLIENT_APP_PRERELEASE,
     FILE_TYPE_DESKTOP,
@@ -74,6 +78,7 @@ from fetchtastic.utils import (
     get_effective_github_token,
 )
 
+from .bootloader import BootloaderRunState
 from .client_app import MeshtasticClientAppDownloader, _parse_snapshot_vc_from_dirname
 from .firmware import FirmwareReleaseDownloader
 from .orchestrator import DownloadOrchestrator
@@ -410,6 +415,16 @@ class DownloadCLIIntegration:
             build_id,
         )
 
+    def _local_bootloaders_dir(self, tag: Optional[str]) -> Optional[str]:
+        """Locate the stored directory for a bootloader release tag."""
+        base = self._download_base_dir()
+        if not base or not tag:
+            return None
+        return self._first_existing_dir(
+            os.path.join(base, FIRMWARE_DIR_NAME, BOOTLOADERS_DIR_NAME),
+            tag,
+        )
+
     def _local_app_dir(
         self, tag: Optional[str], *, prerelease: bool = False
     ) -> Optional[str]:
@@ -572,8 +587,37 @@ class DownloadCLIIntegration:
             else []
         )
 
-        # Actual download count includes snapshots and firmware nightlies for
-        # local reporting.
+        # nRF52 bootloader releases — collected when at least one asset for a
+        # tag was actually downloaded this run (skipped/verified-present tags
+        # are not reported as downloads). NTFY inclusion is gated by
+        # NOTIFY_ON_BOOTLOADERS (default False).
+        downloaded_bootloaders: list[str] = []
+        if self.orchestrator:
+            for result in self.orchestrator.download_results:
+                if (
+                    getattr(result, "file_type", "") == FILE_TYPE_BOOTLOADER
+                    and getattr(result, "success", False)
+                    and not getattr(result, "was_skipped", False)
+                ):
+                    tag = getattr(result, "release_tag", None) or ""
+                    if tag and tag not in downloaded_bootloaders:
+                        downloaded_bootloaders.append(tag)
+
+        notified_bootloaders = (
+            downloaded_bootloaders
+            if (
+                self.config
+                and coerce_bool(
+                    self.config.get(
+                        "NOTIFY_ON_BOOTLOADERS", DEFAULT_NOTIFY_ON_BOOTLOADERS
+                    )
+                )
+            )
+            else []
+        )
+
+        # Actual download count includes snapshots, firmware nightlies, and
+        # bootloader releases for local reporting.
         downloaded_count = (
             len(downloaded_firmwares)
             + len(downloaded_client_apps)
@@ -581,14 +625,18 @@ class DownloadCLIIntegration:
             + len(downloaded_client_app_prereleases)
             + len(downloaded_app_snapshots)
             + len(downloaded_firmware_nightlies)
+            + len(downloaded_bootloaders)
         )
-        # Notifiable count excludes snapshots/nightlies when their gates are False.
+        # Notifiable count excludes snapshots/nightlies/bootloaders when their
+        # notification gates are False.
         notifiable_count = (
             downloaded_count
             - len(downloaded_app_snapshots)
             + len(notified_app_snapshots)
             - len(downloaded_firmware_nightlies)
             + len(notified_firmware_nightlies)
+            - len(downloaded_bootloaders)
+            + len(notified_bootloaders)
         )
         if downloaded_count > 0:
             log.info(f"Downloaded {downloaded_count} new versions")
@@ -626,6 +674,9 @@ class DownloadCLIIntegration:
         )
         nightlies_enabled = save_firmware and coerce_bool(
             cfg.get("CHECK_FIRMWARE_NIGHTLIES", DEFAULT_CHECK_FIRMWARE_NIGHTLIES)
+        )
+        bootloaders_enabled = save_firmware and coerce_bool(
+            cfg.get("CHECK_BOOTLOADERS", DEFAULT_CHECK_BOOTLOADERS)
         )
         app_prereleases_enabled = save_apps and coerce_bool(
             cfg.get("CHECK_APP_PRERELEASES", DEFAULT_CHECK_APP_PRERELEASES)
@@ -670,6 +721,22 @@ class DownloadCLIIntegration:
                     )
                 else:
                     log.info("Latest firmware nightly: none")
+            if bootloaders_enabled:
+                latest_bootloader = (
+                    self.orchestrator.get_latest_bootloader_tag()
+                    if self.orchestrator
+                    else None
+                )
+                if latest_bootloader:
+                    log.info(
+                        "Latest nRF52 bootloader: %s%s",
+                        latest_bootloader,
+                        self._downloaded_age_suffix(
+                            self._local_bootloaders_dir(latest_bootloader)
+                        ),
+                    )
+                else:
+                    log.info("Latest nRF52 bootloader: none")
         if save_apps:
             if latest_client_app:
                 log.info(
@@ -715,6 +782,12 @@ class DownloadCLIIntegration:
                 ", ".join(downloaded_firmware_nightlies),
             )
 
+        if downloaded_bootloaders:
+            log.info(
+                "Downloaded nRF52 bootloader releases: %s",
+                ", ".join(downloaded_bootloaders),
+            )
+
         if failed_downloads:
             log.info(f"{len(failed_downloads)} downloads failed:")
             for failure in failed_downloads:
@@ -741,6 +814,17 @@ class DownloadCLIIntegration:
                 NightlyRunState.CHECK_FAILED,
             )
         )
+        # A bootloader check that failed, or a transaction that was attempted
+        # but not finalized, likewise suppresses the generic up-to-date
+        # log/NTFY: these are distinct failure states, not "up to date".
+        bootloader_incomplete = (
+            self.orchestrator is not None
+            and self.orchestrator.bootloader_run_state
+            in (
+                BootloaderRunState.INCOMPLETE,
+                BootloaderRunState.CHECK_FAILED,
+            )
+        )
         # A stable release fetch (firmware or client app) that failed during
         # the run is likewise a distinct state: "could not check", not
         # "nothing new".
@@ -758,6 +842,7 @@ class DownloadCLIIntegration:
             and not failed_downloads
             and not self.download_run_failed
             and not nightly_incomplete
+            and not bootloader_incomplete
             and not release_check_failed
             and not pipeline_lock_skipped
         ):
@@ -782,6 +867,18 @@ class DownloadCLIIntegration:
                 "Release check failed; could not verify all sources. "
                 "No new versions downloaded."
             )
+        elif downloaded_count == 0 and not failed_downloads and bootloader_incomplete:
+            bootloader_state = self.orchestrator.bootloader_run_state
+            if bootloader_state == BootloaderRunState.CHECK_FAILED:
+                log.info(
+                    "Bootloader check failed; see logs for details. "
+                    "No new versions downloaded."
+                )
+            else:
+                log.info(
+                    "Bootloader release incomplete; tracking, latest pointer, "
+                    "and cleanup deferred. No new versions downloaded."
+                )
         elif (
             downloaded_count == 0
             and not failed_downloads
@@ -820,6 +917,7 @@ class DownloadCLIIntegration:
                     downloaded_client_app_prereleases,
                     downloaded_app_snapshots=notified_app_snapshots,
                     downloaded_firmware_nightlies=notified_firmware_nightlies,
+                    downloaded_bootloaders=notified_bootloaders,
                 )
             elif downloaded_count > 0:
                 # Downloads occurred (e.g. snapshot-only with notifications
@@ -837,6 +935,7 @@ class DownloadCLIIntegration:
                 and not self.download_run_failed
                 and not new_versions_available
                 and not nightly_incomplete
+                and not bootloader_incomplete
                 and not release_check_failed
                 and not pipeline_lock_skipped
             ):

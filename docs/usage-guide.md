@@ -42,6 +42,7 @@ Available commands:
 
 ```bash
 fetchtastic download --force-download   # Bypass caches and recheck all downloads
+fetchtastic download --bootloaders      # Also fetch nRF52 bootloader releases for this run
 fetchtastic download --clear-cache      # Clear cached API data and exit without downloading
 ```
 
@@ -170,8 +171,11 @@ Fetchtastic organizes downloads in a structured way:
 │   │   └── firmware/
 │   ├── prerelease/ (if enabled)
 │   │   └── v2.3.3.abcdef/
-│   └── nightlies/ (if enabled)
-│       └── 2.8.0.f52e2ea/    # rolling experimental nightly build
+│   ├── nightlies/ (if enabled)
+│   │   └── 2.8.0.f52e2ea/    # rolling experimental nightly build
+│   └── bootloaders/ (if enabled)
+│       ├── 2.6.3/            # verified bootloader UF2 + BLE DFU assets
+│       └── latest             # symlink to the newest tag directory
 ```
 
 APKs and desktop installers intentionally share `app/<version>/` because they are treated as client app assets from the same release pipeline.
@@ -301,6 +305,10 @@ Enable prerelease downloads to get the latest development firmware from meshtast
 ### Firmware Nightly Builds
 
 Separate from prereleases, Fetchtastic can download rolling experimental firmware nightly builds from `https://nightly.meshtastic.org` (a Cloudflare R2 bucket; previously `meshtastic.github.io/firmware-nightly`, which stopped refreshing after `meshtastic/firmware#11719`). The layout is flat at the bucket root (`index.json`, release and per-device manifests, and the published binaries). Each publish replaces the rolling upstream contents. The feature is opt-in (`CHECK_FIRMWARE_NIGHTLIES`, default off) and stores builds under `firmware/nightlies/<build_id>/`. Selection uses `EXTRACT_PATTERNS` (the same extraction patterns used for prereleases), not the stable archive selection key; the release-level manifest is always included, and matching per-device manifests and published payloads are selected by the extraction patterns and excludes. Debug `.elf` outputs may appear inside per-device manifests but are packaged separately upstream and are not available from the nightly bucket, so Fetchtastic does not select them. `FIRMWARE_NIGHTLY_VERSIONS_TO_KEEP` (default `1`) controls how many builds are kept, and `NOTIFY_ON_FIRMWARE_NIGHTLIES` (default off) controls NTFY notifications. See the [Configuration Reference](configuration.md) for details.
+
+### nRF52 Bootloader Releases
+
+With `fetchtastic download --bootloaders` (one run) or `CHECK_BOOTLOADERS: true` in the configuration (persistent, default off), Fetchtastic also fetches verified nRF52 bootloader releases from the Meshtastic-maintained nRF52_Bootloader fork for the firmware targets you already selected. Each supported target gets the `update-..._nosd.uf2` update image and the BLE DFU zip in `firmware/bootloaders/<tag>/`, both SHA-256 verified against the manifest. Only the newest tag is kept, and targets the manifest does not cover are reported and skipped — never guessed. Fetchtastic downloads bootloaders; it never flashes them, and it never modifies firmware app files. See the [Configuration Reference](configuration.md) for mapping and digest details.
 
 ### Snapshot Builds
 

@@ -22,6 +22,7 @@ from fetchtastic.client_app_config import normalize_client_app_config
 from fetchtastic.constants import (
     APKS_DIR_NAME,
     DEFAULT_APP_VERSIONS_TO_KEEP,
+    DEFAULT_CHECK_BOOTLOADERS,
     DEFAULT_CHECK_FIRMWARE_NIGHTLIES,
     DEFAULT_FILTER_REVOKED_RELEASES,
     DEFAULT_FIRMWARE_VERSIONS_TO_KEEP,
@@ -32,6 +33,7 @@ from fetchtastic.constants import (
     ERROR_TYPE_UNKNOWN,
     EXECUTABLE_PERMISSIONS,
     FILE_TYPE_APP_SNAPSHOT,
+    FILE_TYPE_BOOTLOADER,
     FILE_TYPE_CLIENT_APP,
     FILE_TYPE_CLIENT_APP_PRERELEASE,
     FILE_TYPE_DESKTOP,
@@ -59,6 +61,11 @@ from fetchtastic.setup_config import is_termux
 from fetchtastic.utils import cleanup_legacy_hash_sidecars, coerce_bool
 
 from .base import BaseDownloader
+from .bootloader import (
+    BootloaderDownloader,
+    BootloaderPlan,
+    BootloaderRunState,
+)
 from .cache import CacheManager, parse_iso_datetime_utc
 from .client_app import (
     MeshtasticClientAppDownloader,
@@ -164,6 +171,9 @@ class DownloadOrchestrator:
         self.firmware_downloader: FirmwareReleaseDownloader = FirmwareReleaseDownloader(
             self.config, self.cache_manager
         )
+        self.bootloader_downloader: BootloaderDownloader = BootloaderDownloader(
+            self.config, self.cache_manager
+        )
 
         # Track results
         self.download_results: List[DownloadResult] = []
@@ -197,6 +207,12 @@ class DownloadOrchestrator:
         # selected asset is successful and on-disk complete.
         self._pending_nightly_build_id: Optional[str] = None
         self._pending_nightly_entries: List[Dict[str, Any]] = []
+        # Run-scoped bootloader state: the opt-in nRF52 bootloader source
+        # reports through these the same way nightlies report through the
+        # nightly transaction state.
+        self.latest_bootloader_tag: Optional[str] = None
+        self.bootloader_run_state: BootloaderRunState = BootloaderRunState.UNCHECKED
+        self._pending_bootloader_plan: Optional[BootloaderPlan] = None
         # Run-scoped selected set: reset at start of _process_firmware_downloads()
         self.firmware_releases_selected: Optional[List[Release]] = None
         self._client_app_downloads_processed = False
@@ -264,6 +280,9 @@ class DownloadOrchestrator:
         self.nightly_run_state = NightlyRunState.UNCHECKED
         self._pending_nightly_build_id = None
         self._pending_nightly_entries = []
+        self.latest_bootloader_tag = None
+        self.bootloader_run_state = BootloaderRunState.UNCHECKED
+        self._pending_bootloader_plan = None
         self.available_new_firmware_versions = []
         self.available_new_client_app_versions = []
         self._client_app_downloads_processed = False
@@ -318,6 +337,11 @@ class DownloadOrchestrator:
         # Process firmware downloads
         self._process_firmware_downloads()
 
+        # Opt-in nRF52 bootloader downloads (separate source, default off).
+        # Independent from firmware stable/prerelease/nightly: a bootloader
+        # error is caught inside _process_bootloaders and cannot break them.
+        self._process_bootloaders()
+
         self._process_client_app_downloads()
 
         # Legacy parity: Repository downloads are handled separately through the interactive
@@ -333,8 +357,142 @@ class DownloadOrchestrator:
         # have run. No-op unless a nightly build is pending finalization.
         self._finalize_nightly_transaction_if_complete()
 
+        # Finalize any in-flight bootloader transaction on the same terms.
+        self._finalize_bootloaders_if_complete()
+
         # Log summary
         self._log_download_summary(start_time)
+
+    def _process_bootloaders(self) -> None:
+        """
+        Process opt-in nRF52 bootloader downloads.
+
+        When ``CHECK_BOOTLOADERS`` is disabled (the default) this method
+        returns without touching the network or the filesystem. When enabled
+        it fetches and validates the maintenance manifest, maps the user's
+        firmware target selection through the manifest tables, and downloads
+        the UF2 + BLE DFU assets for every supported, unambiguously mapped
+        target. Tracking, latest pointer, and keep-1 cleanup advance only
+        after every planned asset is verified on disk.
+        """
+        if not coerce_bool(
+            self.config.get("CHECK_BOOTLOADERS", DEFAULT_CHECK_BOOTLOADERS),
+            DEFAULT_CHECK_BOOTLOADERS,
+        ):
+            return
+        try:
+            plan = self.bootloader_downloader.build_bootloader_plan()
+        except (
+            requests.RequestException,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+        ) as e:
+            logger.error(f"Error fetching the bootloader manifest: {e}", exc_info=True)
+            self.bootloader_run_state = BootloaderRunState.CHECK_FAILED
+            return
+
+        if not plan.targets:
+            for pattern, reason in plan.skipped:
+                logger.info("Bootloader target %s skipped: %s", pattern, reason)
+            logger.warning(
+                "No firmware targets map to bootloader assets; nothing to "
+                "download. Bootloader targets come from the firmware file "
+                "selection and must appear in the manifest's supported "
+                "targets."
+            )
+            self.bootloader_run_state = BootloaderRunState.UNCHECKED
+            return
+        for pattern, reason in plan.skipped:
+            logger.info("Bootloader target %s skipped: %s", pattern, reason)
+
+        if not self.bootloader_downloader.should_process_bootloaders(plan):
+            logger.info("Bootloader release %s is up to date.", plan.tag)
+            self._run_bootloader_maintenance(plan)
+            self.bootloader_run_state = BootloaderRunState.MAINTENANCE
+            self.latest_bootloader_tag = plan.tag
+            return
+
+        logger.info("Downloading nRF52 bootloader release %s", plan.tag)
+        all_success = True
+        for target_plan in plan.targets:
+            for asset in target_plan.assets:
+                result = self.bootloader_downloader.download_bootloader_asset(
+                    plan.tag, asset
+                )
+                self._handle_download_result(result, "bootloader")
+                if not result.success:
+                    all_success = False
+
+        if not all_success:
+            logger.warning(
+                "Bootloader release %s has failed assets; tracking, latest "
+                "pointer, and cleanup deferred",
+                plan.tag,
+            )
+            self._pending_bootloader_plan = plan
+            self.bootloader_run_state = BootloaderRunState.INCOMPLETE
+            return
+
+        self._finalize_bootloader_transaction(plan)
+
+    def _finalize_bootloader_transaction(self, plan: BootloaderPlan) -> None:
+        """
+        Finalize a bootloader transaction exactly once: persist tracking,
+        refresh the latest pointer, and run keep-1 cleanup. Only called when
+        every planned asset is verified on disk.
+        """
+        if not self.bootloader_downloader.update_bootloader_tracking(plan.tag):
+            logger.error(
+                "Bootloader release %s could not persist tracking; latest "
+                "pointer and cleanup deferred",
+                plan.tag,
+            )
+            self._pending_bootloader_plan = plan
+            self.bootloader_run_state = BootloaderRunState.INCOMPLETE
+            return
+        self._pending_bootloader_plan = None
+        self._run_bootloader_maintenance(plan)
+        self.bootloader_run_state = BootloaderRunState.FINALIZED
+        self.latest_bootloader_tag = plan.tag
+
+    def _run_bootloader_maintenance(self, plan: BootloaderPlan) -> None:
+        """Best-effort retention cleanup and latest-pointer repair."""
+        try:
+            self.bootloader_downloader.cleanup_superseded_bootloaders(plan.tag)
+        except (OSError, ValueError) as exc:
+            logger.warning("Bootloader retention cleanup failed: %s", exc)
+        try:
+            self.bootloader_downloader.update_latest_pointer_for_bootloaders(plan.tag)
+        except (OSError, ValueError) as exc:
+            logger.warning("Bootloader latest pointer repair failed: %s", exc)
+
+    def _finalize_bootloaders_if_complete(self) -> None:
+        """
+        Post-retry reconciliation for the in-flight bootloader transaction.
+
+        Finalizes exactly once when every planned asset URL is in the run's
+        success set; otherwise leaves the pending plan in place.
+        """
+        plan = self._pending_bootloader_plan
+        if plan is None:
+            return
+        planned_urls = {
+            asset.url for target_plan in plan.targets for asset in target_plan.assets
+        }
+        successful_urls = {
+            str(result.download_url)
+            for result in self.download_results
+            if result.success and result.file_type == FILE_TYPE_BOOTLOADER
+        }
+        if not planned_urls or not planned_urls.issubset(successful_urls):
+            return
+        self._finalize_bootloader_transaction(plan)
+
+    def get_latest_bootloader_tag(self) -> Optional[str]:
+        """Return the tracked bootloader release tag, or None when untracked."""
+        return self.bootloader_downloader.get_bootloader_tracking_tag()
 
     def _acquire_run_lock(self) -> RunLockAcquireResult:
         """Acquire the run lock, distinguishing contention from unavailability.
@@ -1957,6 +2115,11 @@ class DownloadOrchestrator:
             )
 
         try:
+            if file_type == FILE_TYPE_BOOTLOADER:
+                # Bootloader retries re-verify against the manifest digest
+                # recorded on the failed result; a generic download would
+                # skip that verification.
+                return self.bootloader_downloader.retry_bootloader_asset(failed_result)
             downloader: Optional[BaseDownloader] = None
             if file_type in (
                 FILE_TYPE_CLIENT_APP,

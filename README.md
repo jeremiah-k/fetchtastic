@@ -17,6 +17,7 @@ Requires Python 3.11+; Python 3.10 and earlier are unsupported.
 - 🎯 **Smart Selection**: Choose specific devices, APKs, and desktop installers
 - 📦 **Auto-extraction**: Extract firmware files from zip archives
 - ✅ **Stronger Integrity Checks**: Hash-based verification and ZIP integrity validation
+- 🧩 **nRF52 Bootloader Downloads (opt-in)**: Verified bootloader UF2 and BLE DFU packages for the selected firmware targets, straight from the Meshtastic-maintained nRF52_Bootloader releases. Fetchtastic downloads but never flashes them.
 - 🚦 **GitHub API Resilience**: Centralized release fetching, defensive parsing, caching, and rate-limit-aware behavior
 - 🧵 **Parallel Validation**: Release completeness checks run in parallel for faster scans
 - 🔧 **Easy Setup**: One-command installation with guided setup
@@ -78,6 +79,7 @@ fetchtastic repo browse
 ```bash
 fetchtastic setup         # Run the setup process
 fetchtastic download      # Download firmware and client app assets
+fetchtastic download --bootloaders  # Also fetch nRF52 bootloader releases (one run)
 fetchtastic cache clear   # Clear cached API data
 fetchtastic repo browse   # Browse repository files
 fetchtastic repo clean    # Clean repository downloads
@@ -111,7 +113,8 @@ Downloads are organized in a clean structure:
 │   ├── v2.3.1/
 │   ├── repo-dls/      # Repository browser downloads
 │   ├── prerelease/    # Prerelease firmware (optional)
-│   └── nightlies/     # Rolling experimental firmware nightlies (opt-in)
+│   ├── nightlies/     # Rolling experimental firmware nightlies (opt-in)
+│   └── bootloaders/   # nRF52 bootloader releases (opt-in, verified)
 ```
 
 APKs and desktop installers intentionally share `app/<version>/` because they are treated as client app assets from the same release pipeline.

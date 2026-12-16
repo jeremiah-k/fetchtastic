@@ -16,6 +16,9 @@ from urllib.parse import urlencode
 import requests  # type: ignore[import-untyped]
 
 from fetchtastic.constants import (
+    BOOTLOADER_HTTP_MAX_RETRIES,
+    BOOTLOADER_HTTP_RETRY_STATUSES,
+    BOOTLOADER_MANIFEST_CACHE_EXPIRY_SECONDS,
     COMMIT_TIMESTAMP_CACHE_EXPIRY_HOURS,
     DEFAULT_BACKOFF_FACTOR,
     DEFAULT_REQUEST_TIMEOUT,
@@ -28,6 +31,7 @@ from fetchtastic.constants import (
     GITHUB_API_TIMEOUT,
     GITHUB_RELEASES_CACHE_SCHEMA_VERSION,
     HTTP_STATUS_ERROR_THRESHOLD,
+    MESHTASTIC_BOOTLOADER_MANIFEST_URL,
     MESHTASTIC_GITHUB_IO_CONTENTS_URL,
     RELEASES_CACHE_EXPIRY_HOURS,
 )
@@ -722,6 +726,61 @@ class CacheManager:
         if not isinstance(result, dict):
             raise ValueError(
                 f"Unexpected non-dict nightly payload for {url}: {type(result).__name__}"
+            )
+        return result
+
+    def get_bootloader_manifest(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """
+        Fetch and TTL-cache the nRF52 bootloader maintenance manifest.
+
+        The manifest lives at ``MESHTASTIC_BOOTLOADER_MANIFEST_URL`` and
+        changes only when upstream publishes a bootloader release, so a
+        short TTL (``BOOTLOADER_MANIFEST_CACHE_EXPIRY_SECONDS``) keeps
+        routine reruns on one small cached JSON document. A 404 is NOT
+        short-circuited here: unlike the rolling nightly bucket, an absent
+        maintenance manifest means the source itself is broken, and the
+        caller must treat the resulting empty payload as a failed check.
+        Transport, decode, and shape errors propagate so the orchestrator
+        can mark the run check-failed instead of silently skipping.
+        """
+        cache_file = self.get_cache_file_path("bootloader_manifest")
+        captured: list[BaseException] = []
+
+        def fetcher() -> Any:
+            try:
+                return self._http_get_json_with_retry(
+                    MESHTASTIC_BOOTLOADER_MANIFEST_URL,
+                    max_retries=BOOTLOADER_HTTP_MAX_RETRIES,
+                    retry_statuses=BOOTLOADER_HTTP_RETRY_STATUSES,
+                )
+            except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+                captured.append(exc)
+                return []
+
+        result = self._get_cached_github_data(
+            cache_key="manifest",
+            cache_file=cache_file,
+            data_field_name="payload",
+            fetcher_func=fetcher,
+            force_refresh=force_refresh,
+            cache_expiry_seconds=BOOTLOADER_MANIFEST_CACHE_EXPIRY_SECONDS,
+            path_description="bootloader maintenance manifest",
+            cache_empty_results=False,
+        )
+
+        if captured:
+            # Remove the [] sentinel the cache wrapper stored before
+            # propagating the real transport/decode cause, so a later cached
+            # read cannot mistake it for a valid payload.
+            cache = self.read_json(cache_file)
+            if isinstance(cache, dict) and cache.pop("manifest", None) is not None:
+                self.atomic_write_json(cache_file, cache)
+            raise captured[0]
+
+        if not isinstance(result, dict):
+            raise ValueError(
+                "Unexpected non-dict bootloader manifest payload: "
+                f"{type(result).__name__}"
             )
         return result
 
