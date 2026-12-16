@@ -33,9 +33,9 @@ import datetime
 import fnmatch
 import hashlib
 import json
-import stat
 import os
 import re
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -52,8 +52,8 @@ from fetchtastic.constants import (
     BOOTLOADERS_DIR_NAME,
     DEFAULT_BACKOFF_FACTOR,
     DEFAULT_CHECK_BOOTLOADERS,
-    DEFAULT_CREATE_LATEST_SYMLINKS,
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_CREATE_LATEST_SYMLINKS,
     DEFAULT_REQUEST_TIMEOUT,
     FILE_TYPE_BOOTLOADER,
     FIRMWARE_DIR_NAME,
