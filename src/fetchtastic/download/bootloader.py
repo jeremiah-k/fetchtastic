@@ -714,12 +714,10 @@ class BootloaderDownloader(BaseDownloader):
             configured = True
             resolved = _resolve_extract_patterns(raw)
             if resolved is None:
-                logger.warning(
-                    "%s has an unsupported type or mixed members; bootloader "
-                    "target mapping fails closed",
-                    key,
+                raise ValueError(
+                    f"{key} has an unsupported type or mixed members; "
+                    "bootloader target mapping fails closed"
                 )
-                return None
             for pattern in resolved:
                 if pattern not in seen:
                     seen.add(pattern)
@@ -730,9 +728,10 @@ class BootloaderDownloader(BaseDownloader):
 
     def build_bootloader_plan(self, *, force_refresh: bool = False) -> BootloaderPlan:
         """Fetch + validate the manifest and map the selected targets."""
+        patterns = self.get_selection_patterns()
         raw = self.cache_manager.get_bootloader_manifest(force_refresh=force_refresh)
         manifest = validate_bootloader_manifest(raw)
-        return build_bootloader_plan(manifest, self.get_selection_patterns())
+        return build_bootloader_plan(manifest, patterns)
 
     # ------------------------------------------------------------------
     # Managed path resolution

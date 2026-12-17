@@ -389,7 +389,7 @@ class DownloadOrchestrator:
             TypeError,
             KeyError,
         ) as e:
-            logger.error(f"Error fetching the bootloader manifest: {e}", exc_info=True)
+            logger.error(f"Error preparing the bootloader plan: {e}", exc_info=True)
             self.bootloader_run_state = BootloaderRunState.CHECK_FAILED
             return
 
@@ -2631,7 +2631,13 @@ class DownloadOrchestrator:
 
         logger.debug("Download pipeline completed")
         logger.debug(f"Time taken: {elapsed_time:.2f} seconds")
-        if not downloaded and total_failures == 0 and not self.release_check_failed:
+        if (
+            not downloaded
+            and total_failures == 0
+            and not self.release_check_failed
+            and self.bootloader_run_state
+            not in (BootloaderRunState.CHECK_FAILED, BootloaderRunState.INCOMPLETE)
+        ):
             logger.debug("All assets are up to date.")
         else:
             # Group results by product category

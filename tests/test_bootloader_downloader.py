@@ -384,7 +384,8 @@ def test_get_selection_patterns_fails_closed_on_malformed_key(tmp_path) -> None:
     downloader = make_downloader(
         tmp_path, {"SELECTED_FIRMWARE_ASSETS": ["rak4631", 42]}
     )
-    assert downloader.get_selection_patterns() is None
+    with pytest.raises(ValueError, match="unsupported type or mixed members"):
+        downloader.get_selection_patterns()
 
 
 def test_get_selection_patterns_fails_closed_on_malformed_extract_patterns(
@@ -397,7 +398,8 @@ def test_get_selection_patterns_fails_closed_on_malformed_extract_patterns(
             "EXTRACT_PATTERNS": ["t-echo", 42],
         },
     )
-    assert downloader.get_selection_patterns() is None
+    with pytest.raises(ValueError, match="unsupported type or mixed members"):
+        downloader.get_selection_patterns()
 
 
 def test_build_bootloader_plan_maps_extraction_patterns_with_family_assets(
