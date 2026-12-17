@@ -617,35 +617,18 @@ def test_cli_setup_command_with_duplicate_sections(mocker):
     mock_setup_run.assert_called_once_with(sections=["firmware", "app"])
 
 
-def test_cli_setup_command_with_update_available(mocker):
-    """Test the 'setup' command when an update is available."""
+def test_cli_setup_command_skips_update_check(mocker):
+    """Setup starts without a blocking PyPI update request."""
     mocker.patch("sys.argv", ["fetchtastic", "setup"])
     mock_setup_run = mocker.patch("fetchtastic.setup_config.run_setup")
-    mock_logger = mocker.patch("fetchtastic.log_utils.logger")
-
-    # Mock version info to indicate update is available
-    mocker.patch(
+    mock_get_version = mocker.patch(
         "fetchtastic.cli.get_version_info", return_value=("1.0.0", "1.1.0", True)
-    )
-    # Mock upgrade command to return expected value
-    mocker.patch(
-        "fetchtastic.cli.get_upgrade_command",
-        return_value="pip install --upgrade fetchtastic",
     )
 
     cli.main()
 
-    # Should run setup
     mock_setup_run.assert_called_once_with(sections=None)
-
-    # Should log update information
-    mock_logger.info.assert_any_call("\nUpdate Available")
-    mock_logger.info.assert_any_call(
-        "A newer version (v1.1.0) of Fetchtastic is available!"
-    )
-    mock_logger.info.assert_any_call(
-        "Run 'pip install --upgrade fetchtastic' to upgrade."
-    )
+    mock_get_version.assert_not_called()
 
 
 @pytest.mark.user_interface

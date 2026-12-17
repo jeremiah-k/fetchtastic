@@ -388,8 +388,6 @@ def main() -> None:
 
     if args.command == "setup":
         display_banner()
-        # Display version information
-        _, latest_version, update_available = get_version_info()
 
         # Check if this is just an integrations update
         if hasattr(args, "update_integrations") and args.update_integrations:
@@ -433,10 +431,6 @@ def main() -> None:
                 combined_sections = list(dict.fromkeys(combined_sections))
 
             setup_config.run_setup(sections=combined_sections or None)
-
-            # Remind about updates at the end if available
-            if update_available and latest_version:
-                _display_update_reminder(latest_version)
     elif args.command == "download":
         display_banner()
         config, integration = _prepare_command_run()
