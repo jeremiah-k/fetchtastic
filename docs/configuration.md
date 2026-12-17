@@ -85,20 +85,20 @@ Use `SELECTED_APP_ASSETS` for new configs. It is the authoritative client app se
 
 ## Firmware Downloads
 
-| Key                                   | Default      | Description                                                                                                 |
-| ------------------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------- |
-| `SAVE_FIRMWARE`                       | setup choice | Enables firmware release downloads.                                                                         |
-| `SELECTED_FIRMWARE_ASSETS`            | setup choice | Firmware asset patterns to download, such as device names or board identifiers.                             |
-| `FIRMWARE_VERSIONS_TO_KEEP`           | `2`          | Number of stable firmware releases to retain.                                                               |
-| `KEEP_LAST_BETA`                      | `false`      | Retain the newest beta release in addition to the stable retention window.                                  |
-| `FILTER_REVOKED_RELEASES`             | `true`       | Excludes revoked firmware releases from normal selection and latest eligibility.                            |
-| `ADD_CHANNEL_SUFFIXES_TO_DIRECTORIES` | `true`       | Adds channel suffixes such as `-beta` or `-rc` to firmware directory names where needed.                    |
-| `PRESERVE_LEGACY_FIRMWARE_BASE_DIRS`  | `true`       | Keeps legacy firmware base directories during cleanup when channel-suffixed storage is used.                |
-| `CHECK_FIRMWARE_NIGHTLIES`            | `false`      | Opt-in for rolling experimental firmware nightly builds. Disabled unless explicitly enabled.                |
-| `FIRMWARE_NIGHTLY_VERSIONS_TO_KEEP`   | `1`          | Number of nightly build directories to retain when nightlies are enabled. Minimum 1.                        |
-| `NOTIFY_ON_FIRMWARE_NIGHTLIES`        | `false`      | Include firmware nightly builds in NTFY notifications. Does not affect local logs or counts.                |
-| `CHECK_BOOTLOADERS`                   | `false`      | Opt-in for nRF52 bootloader releases for the selected firmware targets. Disabled unless explicitly enabled. |
-| `NOTIFY_ON_BOOTLOADERS`               | `false`      | Include bootloader release tags in NTFY notifications. Does not affect local logs or counts.                |
+| Key                                   | Default      | Description                                                                                                                                                                                      |
+| ------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SAVE_FIRMWARE`                       | setup choice | Enables firmware release downloads.                                                                                                                                                              |
+| `SELECTED_FIRMWARE_ASSETS`            | setup choice | Firmware asset patterns to download, such as device names or board identifiers.                                                                                                                  |
+| `FIRMWARE_VERSIONS_TO_KEEP`           | `2`          | Number of stable firmware releases to retain.                                                                                                                                                    |
+| `KEEP_LAST_BETA`                      | `false`      | Retain the newest beta release in addition to the stable retention window.                                                                                                                       |
+| `FILTER_REVOKED_RELEASES`             | `true`       | Excludes revoked firmware releases from normal selection and latest eligibility.                                                                                                                 |
+| `ADD_CHANNEL_SUFFIXES_TO_DIRECTORIES` | `true`       | Adds channel suffixes such as `-beta` or `-rc` to firmware directory names where needed.                                                                                                         |
+| `PRESERVE_LEGACY_FIRMWARE_BASE_DIRS`  | `true`       | Keeps legacy firmware base directories during cleanup when channel-suffixed storage is used.                                                                                                     |
+| `CHECK_FIRMWARE_NIGHTLIES`            | `false`      | Opt-in for rolling experimental firmware nightly builds. Disabled unless explicitly enabled.                                                                                                     |
+| `FIRMWARE_NIGHTLY_VERSIONS_TO_KEEP`   | `1`          | Number of nightly build directories to retain when nightlies are enabled. Minimum 1.                                                                                                             |
+| `NOTIFY_ON_FIRMWARE_NIGHTLIES`        | `false`      | Include firmware nightly builds in NTFY notifications. Does not affect local logs or counts.                                                                                                     |
+| `CHECK_BOOTLOADERS`                   | `false`      | Opt-in for nRF52 bootloader releases for the selected firmware targets. Disabled unless explicitly enabled in configuration, by `fetchtastic setup`, or by `fetchtastic download --bootloaders`. |
+| `NOTIFY_ON_BOOTLOADERS`               | `false`      | Include bootloader release tags in NTFY notifications. Does not affect local logs or counts.                                                                                                     |
 
 ### nRF52 Bootloader Releases
 
@@ -109,7 +109,7 @@ When `CHECK_BOOTLOADERS` is enabled (or `fetchtastic download --bootloaders` is 
 
 Behavior and limits:
 
-- **Target mapping.** Targets come from your firmware file selection (`SELECTED_FIRMWARE_ASSETS`, or the legacy `EXTRACT_PATTERNS` key when the dedicated key is absent). A pattern maps to a manifest target by exact name or by a `-`/`_`-bounded prefix/suffix of one (so `t1000-e-` maps to the `tracker-t1000-e` target). Wildcard patterns work but are skipped as ambiguous when they match more than one target. Patterns that match no supported target (for example `device-` or `rak4631_eth`) are reported and skipped, never guessed.
+- **Target mapping.** Targets are derived from both `SELECTED_FIRMWARE_ASSETS` and `EXTRACT_PATTERNS`, resolved into one deduplicated pattern list. `SELECTED_FIRMWARE_ASSETS` names downloaded release assets (including family archives); `EXTRACT_PATTERNS` names board files inside those archives. A board-level pattern maps to a manifest target by exact name or by a `-`/`_`-bounded prefix/suffix of one (so `t1000-e-` maps to the `tracker-t1000-e` target). Wildcard patterns work but are skipped as ambiguous when they match more than one target. Patterns that match no supported target (for example `device-` or `rak4631_eth`) are reported and skipped, never guessed.
 - **Digest verification.** Every downloaded asset is SHA-256 verified against the digest the manifest supplies for exactly that asset: the UF2 digest comes from the `otafixByBoardId` entries that resolve to the target's board slug, the BLE DFU zip digest from the target's `otafixBleDfuByTarget` entry. A target whose UF2 digest is missing or ambiguous across manifest entries is skipped with a clear report rather than downloaded unverified.
 - **Retention.** After every planned asset is reverified and the new tag is tracked, older recorded releases containing only their verified assets are removed. Unrecorded directories, modified files, and unrelated files are left alone. The `latest` relative symlink is best effort and respects `CREATE_LATEST_SYMLINKS`. A cache refresh preserves the previous verified tracking tag.
 - **Default off, no flashing.** With `CHECK_BOOTLOADERS` unset or false, nothing is fetched, written, or notified. Fetchtastic downloads bootloaders for you to install manually; it never flashes them, rewrites hex files, or touches firmware app images. Only install the assets whose slug matches your exact board.

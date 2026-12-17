@@ -694,35 +694,39 @@ class BootloaderDownloader(BaseDownloader):
 
     def get_selection_patterns(self) -> Optional[List[str]]:
         """
-        Resolve the firmware target-selection patterns.
+        Resolve board-level target patterns for bootloader matching.
 
-        ``SELECTED_FIRMWARE_ASSETS`` (written by the firmware asset menu) is
-        the primary source; a present-but-malformed value fails closed. The
-        legacy ``EXTRACT_PATTERNS`` key is used when the dedicated key is
-        absent, with the same deprecation warning the prerelease selector
-        emits. Returns None when neither key holds usable patterns.
+        ``SELECTED_FIRMWARE_ASSETS`` names downloaded firmware archives and
+        ``EXTRACT_PATTERNS`` names the board files inside family archives, so
+        both can identify manifest targets. Resolve both keys, deduplicate in
+        first-seen order, and fail closed when either present key is malformed.
+        Returns None when neither key is configured.
         """
-        if "SELECTED_FIRMWARE_ASSETS" in self.config:
-            resolved = _resolve_extract_patterns(
-                self.config.get("SELECTED_FIRMWARE_ASSETS")
-            )
+        patterns: List[str] = []
+        seen: set[str] = set()
+        configured = False
+        for key in ("SELECTED_FIRMWARE_ASSETS", "EXTRACT_PATTERNS"):
+            if key not in self.config:
+                continue
+            raw = self.config.get(key)
+            if raw is None:
+                continue
+            configured = True
+            resolved = _resolve_extract_patterns(raw)
             if resolved is None:
                 logger.warning(
-                    "SELECTED_FIRMWARE_ASSETS has an unsupported type or mixed "
-                    "members; bootloader target mapping fails closed"
+                    "%s has an unsupported type or mixed members; bootloader "
+                    "target mapping fails closed",
+                    key,
                 )
                 return None
-            return resolved
-        resolved = _resolve_extract_patterns(self.config.get("EXTRACT_PATTERNS"))
-        if resolved is None:
+            for pattern in resolved:
+                if pattern not in seen:
+                    seen.add(pattern)
+                    patterns.append(pattern)
+        if not configured:
             return None
-        if resolved:
-            logger.warning(
-                "Using EXTRACT_PATTERNS for bootloader target selection is "
-                "deprecated. Please re-run 'fetchtastic setup' to update your "
-                "configuration."
-            )
-        return resolved
+        return patterns
 
     def build_bootloader_plan(self, *, force_refresh: bool = False) -> BootloaderPlan:
         """Fetch + validate the manifest and map the selected targets."""

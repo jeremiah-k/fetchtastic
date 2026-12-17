@@ -340,19 +340,43 @@ def test_build_bootloader_plan_without_patterns_reports_empty_selection() -> Non
 # ---------- selection pattern resolution ----------
 
 
-def test_get_selection_patterns_prefers_dedicated_key(tmp_path) -> None:
+def test_get_selection_patterns_combines_asset_and_extract_patterns(tmp_path) -> None:
     downloader = make_downloader(
         tmp_path,
         {
             "SELECTED_FIRMWARE_ASSETS": ["rak4631"],
-            "EXTRACT_PATTERNS": ["t-echo"],
+            "EXTRACT_PATTERNS": ["t-echo-", "rak4631"],
+        },
+    )
+    assert downloader.get_selection_patterns() == ["rak4631", "t-echo-"]
+
+
+def test_get_selection_patterns_falls_back_to_extract_patterns(tmp_path) -> None:
+    downloader = make_downloader(tmp_path, {"EXTRACT_PATTERNS": ["t-echo-"]})
+    assert downloader.get_selection_patterns() == ["t-echo-"]
+
+
+def test_get_selection_patterns_treats_null_extract_patterns_as_absent(
+    tmp_path,
+) -> None:
+    downloader = make_downloader(
+        tmp_path,
+        {
+            "SELECTED_FIRMWARE_ASSETS": ["rak4631"],
+            "EXTRACT_PATTERNS": None,
         },
     )
     assert downloader.get_selection_patterns() == ["rak4631"]
 
 
-def test_get_selection_patterns_falls_back_to_extract_patterns(tmp_path) -> None:
-    downloader = make_downloader(tmp_path, {"EXTRACT_PATTERNS": ["t-echo-"]})
+def test_get_selection_patterns_treats_null_selected_assets_as_absent(tmp_path) -> None:
+    downloader = make_downloader(
+        tmp_path,
+        {
+            "SELECTED_FIRMWARE_ASSETS": None,
+            "EXTRACT_PATTERNS": ["t-echo-"],
+        },
+    )
     assert downloader.get_selection_patterns() == ["t-echo-"]
 
 
@@ -361,6 +385,38 @@ def test_get_selection_patterns_fails_closed_on_malformed_key(tmp_path) -> None:
         tmp_path, {"SELECTED_FIRMWARE_ASSETS": ["rak4631", 42]}
     )
     assert downloader.get_selection_patterns() is None
+
+
+def test_get_selection_patterns_fails_closed_on_malformed_extract_patterns(
+    tmp_path,
+) -> None:
+    downloader = make_downloader(
+        tmp_path,
+        {
+            "SELECTED_FIRMWARE_ASSETS": ["rak4631"],
+            "EXTRACT_PATTERNS": ["t-echo", 42],
+        },
+    )
+    assert downloader.get_selection_patterns() is None
+
+
+def test_build_bootloader_plan_maps_extraction_patterns_with_family_assets(
+    tmp_path,
+) -> None:
+    downloader = make_downloader(
+        tmp_path,
+        {
+            "SELECTED_FIRMWARE_ASSETS": ["firmware-nrf52840.zip"],
+            "EXTRACT_PATTERNS": ["rak4631-", "t1000-e-"],
+        },
+    )
+    manifest = validate_bootloader_manifest(make_manifest())
+    plan = build_bootloader_plan(manifest, downloader.get_selection_patterns())
+    assert [target.target for target in plan.targets] == [
+        "rak4631",
+        "tracker-t1000-e",
+    ]
+    assert ("firmware-nrf52840.zip", "matches no manifest target") in plan.skipped
 
 
 def test_get_selection_patterns_explicit_empty_is_empty(tmp_path) -> None:

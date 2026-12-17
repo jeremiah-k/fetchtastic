@@ -2367,8 +2367,8 @@ def test_setup_firmware_keep_last_beta_interactive(mock_input):
     """Interactive runs should prompt for KEEP_LAST_BETA."""
     config = {"KEEP_LAST_BETA": False}
 
-    # Inputs: channel suffix, versions, keep-beta, auto-extract, prerelease, nightly
-    mock_input.side_effect = ["n", "2", "y", "n", "n", "n"]
+    # Inputs: channel suffix, versions, keep-beta, auto-extract, prerelease, nightly, bootloaders
+    mock_input.side_effect = ["n", "2", "y", "n", "n", "n", "n"]
 
     with (
         patch("sys.stdin.isatty", return_value=True),
@@ -2379,6 +2379,43 @@ def test_setup_firmware_keep_last_beta_interactive(mock_input):
         )
 
     assert result["KEEP_LAST_BETA"] is True
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+@patch("builtins.input")
+def test_setup_firmware_interactive_bootloader_opt_in(mock_input):
+    """Interactive firmware setup exposes the bootloader opt-in."""
+    config = {}
+
+    # Inputs: suffix, versions, keep-beta, auto-extract, prerelease, nightly, bootloaders
+    mock_input.side_effect = ["n", "2", "n", "n", "n", "n", "y"]
+
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch.dict(os.environ, {"CI": ""}),
+    ):
+        result = setup_config._setup_firmware(
+            config, is_first_run=True, default_versions=2
+        )
+
+    assert result["CHECK_BOOTLOADERS"] is True
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+@patch("builtins.input")
+def test_setup_firmware_noninteractive_preserves_bootloader_setting(mock_input):
+    """Non-interactive setup keeps the configured bootloader preference."""
+    config = {"CHECK_BOOTLOADERS": True}
+    mock_input.side_effect = ["n", "2", "n", "n", "n"]
+
+    with patch("sys.stdin.isatty", return_value=False):
+        result = setup_config._setup_firmware(
+            config, is_first_run=True, default_versions=2
+        )
+
+    assert result["CHECK_BOOTLOADERS"] is True
 
 
 @pytest.mark.configuration
