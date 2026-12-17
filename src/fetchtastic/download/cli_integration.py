@@ -420,7 +420,7 @@ class DownloadCLIIntegration:
         base = self._download_base_dir()
         if not base or not tag:
             return None
-        path = os.path.join(base, FIRMWARE_DIR_NAME, BOOTLOADERS_DIR_NAME, tag)
+        path = os.path.join(base, BOOTLOADERS_DIR_NAME, tag)
         try:
             with os.scandir(path) as entries:
                 if any(

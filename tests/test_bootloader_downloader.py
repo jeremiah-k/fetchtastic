@@ -374,9 +374,7 @@ def test_get_selection_patterns_explicit_empty_is_empty(tmp_path) -> None:
 def test_resolve_target_creates_tag_directory(tmp_path) -> None:
     downloader = make_downloader(tmp_path)
     path = downloader.get_bootloader_target_path("2.6.3", "update-x.uf2", create=True)
-    expected = (
-        tmp_path / "downloads" / "firmware" / "bootloaders" / "2.6.3" / "update-x.uf2"
-    )
+    expected = tmp_path / "downloads" / "bootloaders" / "2.6.3" / "update-x.uf2"
     assert path == str(expected)
     assert expected.parent.is_dir()
 
@@ -386,7 +384,7 @@ def test_resolve_target_refuses_symlink_ancestors(tmp_path) -> None:
     downloads.mkdir(parents=True)
     outside = tmp_path / "outside"
     outside.mkdir()
-    (downloads / "firmware").symlink_to(outside)
+    (downloads / "bootloaders").symlink_to(outside)
     downloader = make_downloader(tmp_path)
     with pytest.raises(ValueError):
         downloader.get_bootloader_target_path("2.6.3", "update-x.uf2", create=True)
@@ -443,7 +441,7 @@ def test_download_bootloader_asset_verifies_and_installs(tmp_path, mocker) -> No
     )
     result = downloader.download_bootloader_asset("2.6.3", asset)
     assert result.success and not result.was_skipped
-    written = tmp_path / "downloads" / "firmware" / "bootloaders" / "2.6.3" / asset.name
+    written = tmp_path / "downloads" / "bootloaders" / "2.6.3" / asset.name
     assert written.read_bytes() == content
     assert result.file_size == len(content)
     # No partial temp files remain.
@@ -474,7 +472,7 @@ def test_download_bootloader_asset_removes_hash_mismatch(tmp_path, mocker) -> No
     assert not result.success
     assert result.is_retryable is False
     assert result.error_type == "validation_error"
-    target = tmp_path / "downloads" / "firmware" / "bootloaders" / "2.6.3" / asset.name
+    target = tmp_path / "downloads" / "bootloaders" / "2.6.3" / asset.name
     assert not target.exists()
     tag_dir = target.parent
     assert not [p for p in tag_dir.iterdir() if p.name.startswith(".tmp-bootloader-")]
@@ -537,7 +535,7 @@ def test_download_bootloader_asset_network_failure_is_retryable(
     assert not result.success
     assert result.is_retryable is True
     assert result.error_type == "network_error"
-    tag_dir = tmp_path / "downloads" / "firmware" / "bootloaders" / "2.6.3"
+    tag_dir = tmp_path / "downloads" / "bootloaders" / "2.6.3"
     if tag_dir.exists():
         assert not [
             p for p in tag_dir.iterdir() if p.name.startswith(".tmp-bootloader-")
@@ -552,7 +550,7 @@ def test_download_bootloader_asset_refuses_symlink_target(tmp_path, mocker) -> N
         sha256=digest(b"x"),
         kind="uf2",
     )
-    tag_dir = tmp_path / "downloads" / "firmware" / "bootloaders" / "2.6.3"
+    tag_dir = tmp_path / "downloads" / "bootloaders" / "2.6.3"
     tag_dir.mkdir(parents=True)
     (tag_dir / asset.name).symlink_to(tmp_path / "outside-target")
     request_calls: list[Any] = []
@@ -584,7 +582,7 @@ def test_retry_bootloader_asset_verifies_against_recorded_digest(
         sha256=digest(content),
         kind="uf2",
     )
-    target = tmp_path / "downloads" / "firmware" / "bootloaders" / "2.6.3" / asset.name
+    target = tmp_path / "downloads" / "bootloaders" / "2.6.3" / asset.name
     failed = downloader.create_download_result(
         success=False,
         release_tag="2.6.3",
@@ -663,7 +661,7 @@ def test_tracking_roundtrip_and_should_process(tmp_path, mocker) -> None:
     assert downloader.should_process_bootloaders(plan) is False
 
     # Corrupting one tracked asset flips the decision back to "process".
-    tag_dir = tmp_path / "downloads" / "firmware" / "bootloaders" / "2.6.3"
+    tag_dir = tmp_path / "downloads" / "bootloaders" / "2.6.3"
     first_asset = plan.targets[0].assets[0]
     (tag_dir / first_asset.name).write_bytes(b"corrupted")
     assert downloader.should_process_bootloaders(plan) is True
@@ -671,7 +669,7 @@ def test_tracking_roundtrip_and_should_process(tmp_path, mocker) -> None:
 
 def test_cleanup_superseded_bootloaders_keeps_only_current(tmp_path) -> None:
     downloader = make_downloader(tmp_path)
-    root = tmp_path / "downloads" / "firmware" / "bootloaders"
+    root = tmp_path / "downloads" / "bootloaders"
     (root / "2.6.3").mkdir(parents=True)
     (root / "2.5.0").mkdir()
     (root / "not-a-tag").mkdir()
@@ -699,15 +697,14 @@ def test_cleanup_aborts_on_symlinked_root(tmp_path) -> None:
     downloads.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "bootloaders").mkdir()
-    (downloads / "firmware").symlink_to(outside)
+    (downloads / "bootloaders").symlink_to(outside)
     downloader = make_downloader(tmp_path)
     assert downloader.cleanup_superseded_bootloaders("2.6.3") == 0
 
 
 def test_latest_pointer_update(tmp_path) -> None:
     downloader = make_downloader(tmp_path)
-    root = tmp_path / "downloads" / "firmware" / "bootloaders"
+    root = tmp_path / "downloads" / "bootloaders"
     (root / "2.6.3").mkdir(parents=True)
     assert downloader.update_latest_pointer_for_bootloaders("2.6.3") is True
     assert (root / "latest").is_symlink()
@@ -840,7 +837,7 @@ def test_cache_clear_preserves_verified_tracking(tmp_path):
 
 def test_directory_collision_is_nonretryable(tmp_path):
     downloader = make_downloader(tmp_path)
-    root = tmp_path / "downloads" / "firmware" / "bootloaders"
+    root = tmp_path / "downloads" / "bootloaders"
     root.mkdir(parents=True)
     (root / "2.6.3").write_text("not a directory")
     asset = BootloaderAsset(
@@ -898,7 +895,7 @@ def test_redirects_never_read_body_and_close_before_following(tmp_path, mocker):
 @pytest.mark.parametrize("extra", [True, False])
 def test_cleanup_preserves_unrecognized_or_modified_release(tmp_path, extra):
     downloader = make_downloader(tmp_path)
-    root = tmp_path / "downloads" / "firmware" / "bootloaders" / "2.5.0"
+    root = tmp_path / "downloads" / "bootloaders" / "2.5.0"
     root.mkdir(parents=True)
     name = "update-x_bootloader-2.5.0_nosd.uf2"
     (root / name).write_bytes(b"old" if extra else b"modified")
@@ -931,3 +928,41 @@ def test_case_insensitive_asset_aliases_are_rejected(zip_digest):
         build_bootloader_plan(
             validate_bootloader_manifest(raw), ["rak4631", "case-alias"]
         )
+
+
+def test_explicit_clean_removes_only_verified_bootloader_releases(tmp_path):
+    root = tmp_path / "bootloaders"
+    owned = root / "2.5.0"
+    owned.mkdir(parents=True)
+    name = "update-x_bootloader-2.5.0_nosd.uf2"
+    (owned / name).write_bytes(b"old")
+    (owned / ".fetchtastic-bootloader.json").write_text(
+        json.dumps({"tag": "2.5.0", "assets": {name: digest(b"old")}})
+    )
+    (root / "latest").symlink_to("2.5.0")
+    (root / "notes.txt").write_text("keep")
+    (root / "2.6.0").mkdir()
+    (root / "2.6.0" / "backup.uf2").write_bytes(b"keep")
+    assert BootloaderDownloader.cleanup_managed_releases(str(tmp_path)) == 1
+    assert not owned.exists()
+    assert not (root / "latest").is_symlink()
+    assert (root / "notes.txt").read_text() == "keep"
+    assert (root / "2.6.0" / "backup.uf2").read_bytes() == b"keep"
+
+
+def test_explicit_clean_does_not_claim_unrecognized_latest_pointer(tmp_path):
+    root = tmp_path / "bootloaders"
+    root.mkdir()
+    (root / "latest").symlink_to("2026.1")
+    assert BootloaderDownloader.cleanup_managed_releases(str(tmp_path)) == 0
+    assert os.readlink(root / "latest") == "2026.1"
+
+
+def test_automatic_cleanup_preserves_unowned_latest_pointer(tmp_path):
+    downloader = make_downloader(tmp_path)
+    root = tmp_path / "downloads" / "bootloaders"
+    user_dir = root / "user-build"
+    user_dir.mkdir(parents=True)
+    (root / "latest").symlink_to("user-build")
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 0
+    assert os.readlink(root / "latest") == "user-build"

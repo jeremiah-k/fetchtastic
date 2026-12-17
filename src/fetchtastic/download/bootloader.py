@@ -22,9 +22,9 @@ entry for it AND every board-ID entry that resolves to the target's slug
 agrees on a single UF2 digest. Anything else is reported and skipped —
 targets, slugs, and digests are never guessed.
 
-Fetchtastic downloads bootloaders into ``firmware/bootloaders/<tag>/``; it
-never flashes them, never rewrites hex files, and never touches firmware app
-images. The whole source is opt-in: nothing here runs unless
+Fetchtastic downloads bootloaders into ``bootloaders/<tag>/`` beside
+``firmware/``; it never flashes them, never rewrites hex files, and never
+touches firmware app images. The whole source is opt-in: nothing here runs unless
 ``CHECK_BOOTLOADERS`` is enabled or ``fetchtastic download --bootloaders``
 is passed.
 """
@@ -56,7 +56,6 @@ from fetchtastic.constants import (
     DEFAULT_CREATE_LATEST_SYMLINKS,
     DEFAULT_REQUEST_TIMEOUT,
     FILE_TYPE_BOOTLOADER,
-    FIRMWARE_DIR_NAME,
     MAX_BOOTLOADER_ASSET_BYTES,
 )
 from fetchtastic.log_utils import logger
@@ -669,10 +668,10 @@ class BootloaderDownloader(BaseDownloader):
     """
     Downloads and maintains verified nRF52 bootloader releases.
 
-    Storage layout: ``firmware/bootloaders/<tag>/<asset>`` with a keep-1
-    retention policy for exclusively managed releases, a ``latest``
-    pointer inside ``bootloaders/``, and release tracking in the shared
-    cache directory.
+    Storage layout: ``bootloaders/<tag>/<asset>`` alongside ``firmware/``
+    with a keep-1 retention policy for exclusively managed releases, a
+    ``latest`` pointer inside ``bootloaders/``, and release tracking in
+    the shared cache directory.
     """
 
     def __init__(
@@ -682,8 +681,8 @@ class BootloaderDownloader(BaseDownloader):
 
     @property
     def bootloaders_root(self) -> str:
-        """Managed ``firmware/bootloaders/`` directory under the download dir."""
-        return os.path.join(self.download_dir, FIRMWARE_DIR_NAME, BOOTLOADERS_DIR_NAME)
+        """Managed ``bootloaders/`` directory beside ``firmware/``."""
+        return os.path.join(self.download_dir, BOOTLOADERS_DIR_NAME)
 
     def bootloaders_enabled(self) -> bool:
         """Return True when CHECK_BOOTLOADERS is enabled (opt-in, default off)."""
@@ -736,7 +735,7 @@ class BootloaderDownloader(BaseDownloader):
 
     def _resolve_bootloader_target(self, tag: str, name: str, *, create: bool) -> str:
         """
-        Resolve ``firmware/bootloaders/<tag>/<name>`` after safety checks.
+        Resolve ``bootloaders/<tag>/<name>`` after safety checks.
 
         Mirrors the firmware-nightly resolver: tag and name must be single
         safe components, no managed ancestor may be a symlink, and the
@@ -755,9 +754,9 @@ class BootloaderDownloader(BaseDownloader):
                 f"Unsafe bootloader asset name (multi-component): {name!r}"
             )
 
-        root = self.bootloaders_root
-        firmware_parent = os.path.join(self.download_dir, FIRMWARE_DIR_NAME)
-        for ancestor in (root, firmware_parent, self.download_dir):
+        root = os.path.normpath(self.bootloaders_root)
+        download_dir = os.path.normpath(self.download_dir)
+        for ancestor in (root, download_dir):
             if os.path.islink(ancestor):
                 raise ValueError(
                     f"Refusing bootloader path through symlink ancestor: {ancestor}"
@@ -1306,9 +1305,20 @@ class BootloaderDownloader(BaseDownloader):
         are unlinked (never recursively delete a directory), and an invalid or
         dangling ``latest`` pointer is removed. Returns the count removed.
         """
-        root = self.bootloaders_root
-        firmware_parent = os.path.join(self.download_dir, FIRMWARE_DIR_NAME)
-        for ancestor in (self.download_dir, firmware_parent, root):
+        return self.cleanup_managed_releases(self.download_dir, current_tag)
+
+    @classmethod
+    def cleanup_managed_releases(
+        cls, download_dir: str, current_tag: Optional[str] = None
+    ) -> int:
+        """Remove exclusively verified managed releases, retaining current_tag if given.
+
+        Explicit clean uses the same ownership proof as automatic retention.
+        It must not claim an unrelated directory merely named bootloaders.
+        """
+        download_dir = os.path.normpath(download_dir)
+        root = os.path.join(download_dir, BOOTLOADERS_DIR_NAME)
+        for ancestor in (download_dir, root):
             if os.path.islink(ancestor):
                 logger.warning(
                     "Refusing bootloader cleanup through symlink ancestor: %s", ancestor
@@ -1318,13 +1328,14 @@ class BootloaderDownloader(BaseDownloader):
             return 0
         try:
             if not _is_within_base(
-                os.path.realpath(self.download_dir), os.path.realpath(root)
+                os.path.realpath(download_dir), os.path.realpath(root)
             ):
                 return 0
         except (OSError, ValueError):
             return 0
 
         removed = 0
+        removed_tags: set[str] = set()
         try:
             entries = list(os.scandir(root))
         except OSError as exc:
@@ -1337,7 +1348,7 @@ class BootloaderDownloader(BaseDownloader):
                 continue
             if not _TAG_RX.fullmatch(entry.name):
                 continue
-            assets = self._managed_assets(entry.path, entry.name)
+            assets = cls._managed_assets(entry.path, entry.name)
             if assets is None:
                 continue
             try:
@@ -1355,16 +1366,38 @@ class BootloaderDownloader(BaseDownloader):
                 )
                 continue
             removed += 1
+            removed_tags.add(entry.name)
+
         # A latest pointer that survived cleanup must not dangle: remove it
-        # when its recorded tag directory is gone (a following finalize or
-        # maintenance pass recreates it for the current tag).
+        # only when its target is a release removed by this cleanup, or when
+        # automatic maintenance finds its current-tag target missing.
+        def _points_to_removed_release(pointed: str) -> bool:
+            if not pointed:
+                return False
+            if pointed in removed_tags:
+                return not os.path.lexists(os.path.join(root, pointed))
+            if os.path.isabs(pointed):
+                normalized = os.path.normpath(pointed)
+                return any(
+                    normalized == os.path.normpath(os.path.join(root, tag))
+                    and not os.path.lexists(os.path.join(root, tag))
+                    for tag in removed_tags
+                )
+            return False
+
         latest_path = os.path.join(root, "latest")
         if os.path.islink(latest_path):
             try:
                 pointed = os.readlink(latest_path)
             except OSError:
                 pointed = ""
-            if pointed != current_tag or not os.path.isdir(os.path.join(root, pointed)):
+            if current_tag is None:
+                if _points_to_removed_release(pointed):
+                    remove_latest_pointer(root)
+            elif pointed == current_tag:
+                if not os.path.isdir(os.path.join(root, pointed)):
+                    remove_latest_pointer(root)
+            elif _points_to_removed_release(pointed):
                 remove_latest_pointer(root)
         elif os.path.lexists(latest_path):
             # A regular file or other non-symlink entry named "latest" is not

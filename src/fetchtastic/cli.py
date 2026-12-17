@@ -14,6 +14,7 @@ import platformdirs
 
 from fetchtastic import log_utils, setup_config, utils
 from fetchtastic.constants import (
+    BOOTLOADERS_DIR_NAME,
     FIRMWARE_DIR_NAME,
     FIRMWARE_DIR_PREFIX,
     MANAGED_DIRECTORIES,
@@ -28,6 +29,7 @@ from fetchtastic.constants import (
     WINDOWS_SHORTCUT_FILE,
 )
 from fetchtastic.download import cli_integration as download_cli_integration
+from fetchtastic.download.bootloader import BootloaderDownloader
 from fetchtastic.download.repository import RepositoryDownloader
 from fetchtastic.utils import (
     display_banner,
@@ -312,8 +314,8 @@ def main() -> None:
         dest="bootloaders",
         action="store_true",
         help="Also check for and download nRF52 bootloader releases for the "
-        "selected firmware targets (opt-in; stored under "
-        "firmware/bootloaders/). Persist the behavior by setting "
+        "selected firmware targets (opt-in; stored under bootloaders/ "
+        "beside firmware/). Persist the behavior by setting "
         "CHECK_BOOTLOADERS: true in fetchtastic.yaml.",
     )
 
@@ -814,6 +816,15 @@ def run_clean() -> None:
     try:
         with os.scandir(download_dir) as it:
             for entry in it:
+                if entry.name == BOOTLOADERS_DIR_NAME:
+                    removed = BootloaderDownloader.cleanup_managed_releases(
+                        download_dir
+                    )
+                    log_utils.logger.info(
+                        "Removed %d verified bootloader releases; unrecognized data preserved.",
+                        removed,
+                    )
+                    continue
                 # Check if this is a managed directory or file
                 is_managed_dir = (
                     entry.name in MANAGED_DIRECTORIES

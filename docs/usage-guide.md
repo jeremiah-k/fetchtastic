@@ -171,11 +171,11 @@ Fetchtastic organizes downloads in a structured way:
 │   │   └── firmware/
 │   ├── prerelease/ (if enabled)
 │   │   └── v2.3.3.abcdef/
-│   ├── nightlies/ (if enabled)
-│   │   └── 2.8.0.f52e2ea/    # rolling experimental nightly build
-│   └── bootloaders/ (if enabled)
-│       ├── 2.6.3/            # verified bootloader UF2 + BLE DFU assets
-│       └── latest             # symlink to the newest tag directory
+│   └── nightlies/ (if enabled)
+│       └── 2.8.0.f52e2ea/    # rolling experimental nightly build
+├── bootloaders/ (if enabled)
+│   ├── 2.6.3/                # verified bootloader UF2 + BLE DFU assets
+│   └── latest                 # symlink to the newest tag directory
 ```
 
 APKs and desktop installers intentionally share `app/<version>/` because they are treated as client app assets from the same release pipeline.
@@ -308,7 +308,7 @@ Separate from prereleases, Fetchtastic can download rolling experimental firmwar
 
 ### nRF52 Bootloader Releases
 
-With `fetchtastic download --bootloaders` (one run) or `CHECK_BOOTLOADERS: true` in the configuration (persistent, default off), Fetchtastic also fetches verified nRF52 bootloader releases from the Meshtastic-maintained nRF52_Bootloader fork for the firmware targets you already selected. Each supported target gets the `update-..._nosd.uf2` update image and the BLE DFU zip in `firmware/bootloaders/<tag>/`, both SHA-256 verified against the manifest. Retention removes only superseded releases recorded and still verified by Fetchtastic; unrecognized files and directories are preserved. Targets the manifest does not cover are reported and skipped — never guessed. Fetchtastic downloads bootloaders; it never flashes them, and it never modifies firmware app files. See the [Configuration Reference](configuration.md) for mapping and digest details.
+With `fetchtastic download --bootloaders` (one run) or `CHECK_BOOTLOADERS: true` in the configuration (persistent, default off), Fetchtastic also fetches verified nRF52 bootloader releases from the Meshtastic-maintained nRF52_Bootloader fork for the firmware targets you already selected. Each supported target gets the `update-..._nosd.uf2` update image and the BLE DFU zip in `bootloaders/<tag>/`, alongside `firmware/`, both SHA-256 verified against the manifest. Retention removes only superseded releases recorded and still verified by Fetchtastic; unrecognized files and directories are preserved. Targets the manifest does not cover are reported and skipped — never guessed. Fetchtastic downloads bootloaders; it never flashes them, and it never modifies firmware app files. New downloads use the sibling directory; legacy `firmware/bootloaders/` remains untouched by automatic firmware retention, with no automatic migration. Explicit `fetchtastic clean` still removes the managed firmware tree, but removes only exclusively verified releases from the new `bootloaders/` directory; unrelated or modified files there remain, and unrelated `latest` pointers are preserved. See the [Configuration Reference](configuration.md) for mapping and digest details.
 
 ### Snapshot Builds
 

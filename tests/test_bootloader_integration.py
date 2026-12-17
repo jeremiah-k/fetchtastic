@@ -146,14 +146,14 @@ def test_default_off_never_touches_network_or_files(tmp_path, mocker) -> None:
     orchestrator._process_bootloaders()
     assert orchestrator.bootloader_run_state is BootloaderRunState.UNCHECKED
     assert orchestrator.latest_bootloader_tag is None
-    assert not (tmp_path / "downloads" / "firmware" / "bootloaders").exists()
+    assert not (tmp_path / "downloads" / "bootloaders").exists()
     assert orchestrator.download_results == []
 
 
 def test_enabled_run_downloads_verifies_and_finalizes(tmp_path, mocker) -> None:
     config = make_config(tmp_path)
     # An unrecorded directory is not owned by Fetchtastic.
-    bootloaders_root = tmp_path / "downloads" / "firmware" / "bootloaders"
+    bootloaders_root = tmp_path / "downloads" / "bootloaders"
     (bootloaders_root / "2.5.0").mkdir(parents=True)
 
     _mock_bootloader_http(mocker, make_manifest())
@@ -265,7 +265,7 @@ def test_unmappable_targets_report_without_failure(tmp_path, mocker) -> None:
     orchestrator._process_bootloaders()
     assert orchestrator.bootloader_run_state is BootloaderRunState.UNCHECKED
     assert orchestrator.download_results == []
-    assert not (tmp_path / "downloads" / "firmware" / "bootloaders").exists()
+    assert not (tmp_path / "downloads" / "bootloaders").exists()
 
 
 # ---------- summary and notification wiring ----------

@@ -186,6 +186,51 @@ class TestFirmwareReleaseDownloader:
         assert "v2.7.14" in remaining_names
         assert "v2.7.13" in remaining_names
 
+    def test_cleanup_old_versions_preserves_legacy_nested_bootloaders(
+        self, firmware_downloader, tmp_path
+    ):
+        """Legacy firmware/bootloaders is not a release and survives retention."""
+        firmware_downloader.download_dir = str(tmp_path)
+        firmware_downloader.config["FILTER_REVOKED_RELEASES"] = False
+
+        for version in ["v2.7.10", "v2.7.14"]:
+            (tmp_path / "firmware" / version).mkdir(parents=True)
+
+        bootloaders_dir = tmp_path / "firmware" / "bootloaders"
+        tag_dir = bootloaders_dir / "2.6.3"
+        tag_dir.mkdir(parents=True)
+        uf2_name = "update-wiscore_rak4631_board_bootloader-2.6.3_nosd.uf2"
+        (tag_dir / uf2_name).write_bytes(b"uf2")
+        (bootloaders_dir / "latest").symlink_to("2.6.3")
+
+        releases = [Release(tag_name="v2.7.14"), Release(tag_name="v2.7.13")]
+        firmware_downloader.cleanup_old_versions(keep_limit=1, cached_releases=releases)
+
+        remaining = sorted(p.name for p in (tmp_path / "firmware").iterdir())
+        assert remaining == ["bootloaders", "v2.7.14"]
+        assert (tag_dir / uf2_name).read_bytes() == b"uf2"
+        assert (bootloaders_dir / "latest").is_symlink()
+
+    def test_cleanup_old_versions_leaves_sibling_bootloaders(
+        self, firmware_downloader, tmp_path
+    ):
+        """Sibling bootloaders storage is outside the firmware cleanup tree."""
+        firmware_downloader.download_dir = str(tmp_path)
+        firmware_downloader.config["FILTER_REVOKED_RELEASES"] = False
+
+        for version in ["v2.7.10", "v2.7.14"]:
+            (tmp_path / "firmware" / version).mkdir(parents=True)
+        sibling = tmp_path / "bootloaders" / "2.6.3"
+        sibling.mkdir(parents=True)
+        asset = sibling / "update-wiscore_rak4631_board_bootloader-2.6.3_nosd.uf2"
+        asset.write_bytes(b"uf2")
+
+        releases = [Release(tag_name="v2.7.14"), Release(tag_name="v2.7.13")]
+        firmware_downloader.cleanup_old_versions(keep_limit=1, cached_releases=releases)
+
+        assert asset.read_bytes() == b"uf2"
+        assert sorted(p.name for p in (tmp_path / "firmware").iterdir()) == ["v2.7.14"]
+
     def test_cleanup_uses_fresh_release_list_without_refetch(
         self, test_config, tmp_path
     ):
