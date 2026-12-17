@@ -114,6 +114,27 @@ def test_normalize_client_app_config_coerces_non_list_asset_selection():
 
 @pytest.mark.configuration
 @pytest.mark.unit
+def test_setup_downloads_full_rejects_none_and_reprompts(mocker, capsys):
+    """Full setup offers no dead-end none choice; it explains and re-prompts."""
+    from fetchtastic.setup_config import _setup_downloads
+
+    mocker.patch("builtins.input", side_effect=["n", "f"])
+    mocker.patch(
+        "fetchtastic.setup_config.menu_firmware.run_menu",
+        return_value={"selected_assets": ["firmware-esp32.zip"]},
+    )
+
+    updated, save_client_apps, save_firmware = _setup_downloads(
+        {}, is_partial_run=False, wants=lambda section: True
+    )
+    captured = capsys.readouterr()
+
+    assert "at least one download type" in captured.out
+    assert save_client_apps is False
+    assert save_firmware is True
+    assert updated["SELECTED_FIRMWARE_ASSETS"] == ["firmware-esp32.zip"]
+
+
 def test_setup_downloads_partial_non_download_sections_skip_no_download_warning(capsys):
     """Partial runs for non-download sections should not print download-selection warnings."""
     from fetchtastic.setup_config import _setup_downloads
@@ -1710,10 +1731,10 @@ def test_run_setup_first_run_windows(
         "n",  # No auto-extract
         "n",  # No firmware prereleases
         "n",  # No firmware nightlies
-        # Automation/notification/github:
-        "y",  # create startup shortcut
+        # Notification/github/automation:
         "n",  # No NTFY notifications
         "n",  # Would you like to set up a GitHub token now?
+        "y",  # create startup shortcut
         "",  # press enter to close
     ]
     mock_input.side_effect = user_inputs
@@ -1808,12 +1829,12 @@ def test_run_setup_first_run_termux(  # noqa: ARG001
         "n",  # No auto-extract
         "n",  # No firmware prereleases
         "n",  # No firmware nightlies
-        # Automation/notification/github:
+        # Notification/github/automation:
         "y",  # wifi only
-        "h",  # hourly cron job
-        "y",  # boot script
         "n",  # No NTFY notifications
         "n",  # Would you like to set up a GitHub token now?
+        "h",  # hourly cron job
+        "y",  # boot script
         "n",  # Don't perform first run now
     ]
     mock_input.side_effect = user_inputs
@@ -1907,16 +1928,16 @@ def test_run_setup_existing_config(
         "y",  # Confirm extraction/exclude summary
         "y",  # Firmware prereleases
         "n",  # No firmware nightlies
-        # Automation/notification/github:
-        "y",  # reconfigure cron
-        "n",  # no cron job
-        "n",  # no reboot cron
+        # Notification/github/automation:
         "y",  # reconfigure ntfy
         "https://ntfy.sh/new",  # new server
         "new-topic",  # new topic
         "n",  # no copy
         "n",  # no notify on download only
         "n",  # No GitHub token setup
+        "y",  # reconfigure cron
+        "n",  # no cron job
+        "n",  # no reboot cron
         "n",  # Don't perform first run now
     ]
     mock_input.side_effect = user_inputs
@@ -3408,7 +3429,7 @@ def test_setup_downloads_no_longer_prompts_nightly(mocker):
     def fake_input(prompt: str = "", **_kwargs: object) -> str:
         captured.append(prompt)
         lowered = prompt.lower()
-        if "client app assets, firmware, both, or none" in lowered:
+        if "client app assets, firmware" in lowered:
             return "f"
         return "n"
 
@@ -3438,7 +3459,7 @@ def test_setup_downloads_firmware_disabled_forces_nightlies_off(mocker):
     def fake_input(prompt: str = "", **_kwargs: object) -> str:
         captured.append(prompt)
         lowered = prompt.lower()
-        if "client app assets, firmware, both, or none" in lowered:
+        if "client app assets, firmware" in lowered:
             return "a"
         if "how many" in lowered and "version" in lowered:
             return "2"
@@ -3476,7 +3497,7 @@ def test_setup_downloads_full_flow_firmware_section_contiguous(mocker):
 
     def fake_input(prompt: str = "", **_kwargs: object) -> str:
         lowered = prompt.lower()
-        if "client app assets, firmware, both, or none" in lowered:
+        if "client app assets, firmware" in lowered:
             events.append(("event", "download-choice"))
             return "b"
         if "how many versions of the client app" in lowered:
@@ -3550,7 +3571,7 @@ def test_setup_downloads_empty_firmware_selection_disables_nightlies(mocker):
 
     def fake_input(prompt: str = "", **_kwargs: object) -> str:
         lowered = prompt.lower()
-        if "both, or none" in lowered:
+        if "client app assets, firmware" in lowered:
             return "b"
         return "n"
 

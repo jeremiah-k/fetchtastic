@@ -69,6 +69,10 @@ def select_assets(assets: list[str]) -> dict[str, list[str]] | None:
         dict[str, list[str]]: Dictionary {"selected_assets": [base_pattern, ...]} containing base-name patterns for the chosen files.
         None: If the user selects no files.
     """
+    if not assets:
+        print("No firmware files found. Firmware will not be downloaded.")
+        return None
+
     title = """Select the firmware files you want to download (press SPACE to select, ENTER to confirm):
 Note: These are files from the latest release. Version numbers may change in other releases."""
     options = assets
@@ -99,6 +103,9 @@ def run_menu() -> dict[str, list[str]] | None:
     """
     try:
         assets = fetch_firmware_assets()
+        if not assets:
+            print("No firmware files found. Firmware will not be downloaded.")
+            return None
         selection = select_assets(assets)
         if selection is None:
             return None

@@ -254,6 +254,17 @@ fetchtastic setup
 
 For settings that are not covered by setup prompts, see the [Configuration Reference](configuration.md).
 
+### Updating Selected Setup Sections
+
+When a configuration already exists, `fetchtastic setup` offers a section menu; cancel with `q`. To jump directly to one or more sections, pass them as options or positional names:
+
+```bash
+fetchtastic setup --section firmware --section notifications
+fetchtastic setup firmware notifications
+```
+
+Available sections are `base`, `app`, `firmware`, `notifications`, `automation`, and `github`. Partial runs preserve settings in sections you did not select; when re-running the firmware or client app section, answer `n` to the asset-selection menu prompt to keep the existing asset patterns without fetching a new list.
+
 ## Advanced Usage
 
 ### Custom Extraction Patterns

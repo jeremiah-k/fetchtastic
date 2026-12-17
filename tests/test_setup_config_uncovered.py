@@ -150,7 +150,7 @@ def test_setup_downloads_full_run_reprompts_invalid_choice(mocker, capsys):
     )
 
     captured = capsys.readouterr()
-    assert "Invalid choice. Please enter a, f, d, m, b, or n." in captured.out
+    assert "Invalid choice. Please enter a, f, d, m, or b." in captured.out
     assert save_apks is True  # Desktop assets count as client apps
     assert save_firmware is False
     assert updated["SAVE_CLIENT_APPS"] is True
@@ -201,8 +201,8 @@ def test_setup_downloads_full_run_multiple_selection(mocker):
 
 @pytest.mark.configuration
 @pytest.mark.unit
-def test_setup_downloads_full_run_none_selection(mocker):
-    """Test full run with 'none' selection (lines 796-798)."""
+def test_setup_downloads_full_run_rejects_none_selection(mocker, capsys):
+    """Full setup explains why 'none' is rejected and accepts a download type."""
     from fetchtastic.setup_config import _setup_downloads
 
     config = {}
@@ -212,16 +212,21 @@ def test_setup_downloads_full_run_none_selection(mocker):
 
     mocker.patch(
         "builtins.input",
-        side_effect=["n"],  # none
+        side_effect=["n", "d", "n", "n", "n"],
+    )
+    mocker.patch(
+        "fetchtastic.menu_app.run_menu",
+        return_value={"selected_assets": ["meshtastic.dmg"]},
     )
 
     updated, save_apks, save_firmware = _setup_downloads(
         config, is_partial_run=False, wants=wants
     )
 
-    assert save_apks is False
+    assert "at least one download type" in capsys.readouterr().out
+    assert save_apks is True
     assert save_firmware is False
-    assert updated["SAVE_CLIENT_APPS"] is False
+    assert updated["SAVE_CLIENT_APPS"] is True
 
 
 @pytest.mark.configuration
@@ -1087,6 +1092,59 @@ def test_setup_automation_linux_reconfigure_no_reboot(mocker):
     mock_setup_cron.assert_called_once_with("hourly")
 
 
+@pytest.mark.configuration
+@pytest.mark.unit
+def test_setup_automation_linux_cancel_before_prompt_mutations(mocker, capsys):
+    """Ctrl+C during Linux cron reconfiguration prompts leaves cron untouched."""
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch("fetchtastic.setup_config.is_termux", return_value=False)
+    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
+    mocker.patch("fetchtastic.setup_config.check_cron_job_exists", return_value=True)
+    mocker.patch(
+        "fetchtastic.setup_config.check_any_cron_jobs_exist", return_value=True
+    )
+    mocker.patch("builtins.input", side_effect=["y", KeyboardInterrupt()])
+    mock_remove_cron = mocker.patch("fetchtastic.setup_config.remove_cron_job")
+    mock_remove_reboot = mocker.patch("fetchtastic.setup_config.remove_reboot_cron_job")
+    mock_setup_cron = mocker.patch("fetchtastic.setup_config.setup_cron_job")
+    mock_setup_reboot = mocker.patch("fetchtastic.setup_config.setup_reboot_cron_job")
+
+    with pytest.raises(SystemExit) as exc_info:
+        setup_config._setup_automation({}, False, lambda _: True)
+
+    assert exc_info.value.code == 130
+    mock_remove_cron.assert_not_called()
+    mock_remove_reboot.assert_not_called()
+    mock_setup_cron.assert_not_called()
+    mock_setup_reboot.assert_not_called()
+    assert "Cancelled." in capsys.readouterr().out
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+def test_setup_automation_termux_cancel_before_cron_mutations(mocker, capsys):
+    """Ctrl+C at the Termux boot prompt does not configure cron first."""
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch("fetchtastic.setup_config.is_termux", return_value=True)
+    mocker.patch("fetchtastic.setup_config.check_cron_job_exists", return_value=False)
+    mocker.patch(
+        "fetchtastic.setup_config.check_boot_script_exists", return_value=False
+    )
+    mocker.patch("builtins.input", side_effect=["h", KeyboardInterrupt()])
+    mock_install = mocker.patch("fetchtastic.setup_config.install_crond")
+    mock_setup_cron = mocker.patch("fetchtastic.setup_config.setup_cron_job")
+    mock_setup_boot = mocker.patch("fetchtastic.setup_config.setup_boot_script")
+
+    with pytest.raises(SystemExit) as exc_info:
+        setup_config._setup_automation({}, False, lambda _: True)
+
+    assert exc_info.value.code == 130
+    mock_install.assert_not_called()
+    mock_setup_cron.assert_not_called()
+    mock_setup_boot.assert_not_called()
+    assert "Cancelled." in capsys.readouterr().out
+
+
 # Tests for migrate_pip_to_pipx (lines 436-438, 440-441, 482->491, 488-489, 501-506)
 
 
@@ -1218,9 +1276,10 @@ def test_migrate_pip_to_pipx_migration_failure(mocker, capsys):
 
 @pytest.mark.configuration
 @pytest.mark.unit
-def test_safe_input_eof_error(mocker):
-    """Test _safe_input handles EOFError (lines 72-73)."""
+def test_safe_input_noninteractive_eof_returns_default(mocker):
+    """Non-interactive EOF keeps the default for piped/CI inputs."""
     mocker.patch("builtins.input", side_effect=EOFError())
+    mocker.patch("sys.stdin.isatty", return_value=False)
 
     result = setup_config._safe_input("Prompt: ", default="default_value")
 
@@ -1229,13 +1288,35 @@ def test_safe_input_eof_error(mocker):
 
 @pytest.mark.configuration
 @pytest.mark.unit
-def test_safe_input_keyboard_interrupt(mocker):
-    """Test _safe_input handles KeyboardInterrupt (lines 72-73)."""
+def test_safe_input_interactive_eof_cancels(mocker, capsys):
+    """Interactive EOF exits instead of accepting the prompt default."""
+    mocker.patch("builtins.input", side_effect=EOFError())
+    mocker.patch("sys.stdin.isatty", return_value=True)
+
+    with pytest.raises(SystemExit) as exc_info:
+        setup_config._safe_input("Prompt: ", default="default_value")
+
+    captured = capsys.readouterr()
+    assert exc_info.value.code == 130
+    assert "Cancelled." in captured.out
+    assert "Setup cancelled" not in captured.out
+    assert "No changes were saved" not in captured.out
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+def test_safe_input_keyboard_interrupt_cancels(mocker, capsys):
+    """Ctrl+C exits instead of accepting the prompt default."""
     mocker.patch("builtins.input", side_effect=KeyboardInterrupt())
 
-    result = setup_config._safe_input("Prompt: ", default="default_value")
+    with pytest.raises(SystemExit) as exc_info:
+        setup_config._safe_input("Prompt: ", default="default_value")
 
-    assert result == "default_value"
+    captured = capsys.readouterr()
+    assert exc_info.value.code == 130
+    assert "Cancelled." in captured.out
+    assert "Setup cancelled" not in captured.out
+    assert "No changes were saved" not in captured.out
 
 
 # Tests for run_setup exit handling (lines 2206->2210, 2210->exit)

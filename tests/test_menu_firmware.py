@@ -71,6 +71,27 @@ def test_select_assets(mocker):
     assert selected is None
 
 
+def test_select_assets_empty_returns_none_without_picker(mocker, capsys):
+    """An empty asset list is reported without invoking the menu or traceback."""
+    mock_pick = mocker.patch("fetchtastic.menu_firmware.pick")
+
+    assert menu_firmware.select_assets([]) is None
+
+    mock_pick.assert_not_called()
+    assert "No firmware files found" in capsys.readouterr().out
+
+
+def test_run_menu_empty_assets_reports_without_traceback(mocker, capsys):
+    """A failed or empty firmware fetch returns cleanly instead of crashing pick."""
+    mocker.patch("fetchtastic.menu_firmware.fetch_firmware_assets", return_value=[])
+    mock_logger = mocker.patch("fetchtastic.menu_firmware.logger")
+
+    assert menu_firmware.run_menu() is None
+
+    mock_logger.exception.assert_not_called()
+    assert "No firmware files found" in capsys.readouterr().out
+
+
 def test_run_menu(mocker):
     """Test the main menu orchestration."""
     mock_fetch = mocker.patch(

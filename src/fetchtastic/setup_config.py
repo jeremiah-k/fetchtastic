@@ -79,23 +79,30 @@ def _clear_client_app_flags(config: Dict[str, Any]) -> None:
 
 def _safe_input(prompt: str, *, default: str = "") -> str:
     """
-    Safely get user input with EOFError handling for non-interactive environments.
+    Safely get user input, returning defaults only for non-interactive EOF.
 
-    Wraps input() to handle EOFError which can occur in non-interactive
-    environments (CI, piped input, etc.). When EOFError is raised or when
-    the user provides empty input, returns the default value.
+    Empty input and EOF on piped/non-interactive stdin return the supplied
+    default. Ctrl+C, and EOF in an interactive terminal, cancel the current
+    operation with status 130 instead of accepting a potentially destructive
+    default.
 
     Parameters:
         prompt (str): The prompt string to display to the user.
-        default (str): Default value to return if EOFError is raised or input is empty.
+        default (str): Default value to return for empty or piped EOF input.
 
     Returns:
-        str: User input or default value if EOFError occurred or input is empty.
+        str: User input or the default value.
     """
     try:
         response = input(prompt)
         return response or default
-    except (EOFError, KeyboardInterrupt):
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        raise SystemExit(130) from None
+    except EOFError:
+        if sys.stdin.isatty():
+            print("\nCancelled.")
+            raise SystemExit(130) from None
         return default
 
 
@@ -855,22 +862,26 @@ def _setup_downloads(
             "multiple",
             "b",
             "both",
-            "n",
-            "none",
         }
         while True:
             save_choice = (
                 _safe_input(
-                    "Would you like to download client app assets, firmware, both, or none? [a/f/b/n] (default: both): ",
+                    "Would you like to download client app assets, firmware, or both? [a/f/b] (default: both): ",
                     default="b",
                 )
                 .strip()
                 .lower()
                 or "b"
             )
+            if save_choice in {"n", "none"}:
+                print(
+                    "Setup needs at least one download type (client app assets or firmware). "
+                    "Choose a, f, or b."
+                )
+                continue
             if save_choice in valid_choices:
                 break
-            print("Invalid choice. Please enter a, f, d, m, b, or n.")
+            print("Invalid choice. Please enter a, f, d, m, or b.")
 
         if save_choice in ("a", "app", "c", "client", "d", "desktop"):
             save_client_apps = True
@@ -890,9 +901,6 @@ def _setup_downloads(
                 _safe_input("Download firmware? [y/n] (default: yes): ", default="y"),
                 default=True,
             )
-        elif save_choice in ("n", "none"):
-            save_client_apps = False
-            save_firmware = False
         else:
             save_client_apps = True
             save_firmware = True
@@ -1533,18 +1541,29 @@ def _setup_firmware(
 
 
 def _configure_cron_job(
-    install_crond_needed: bool = False, *, remove_existing_on_none: bool = False
+    install_crond_needed: bool = False,
+    *,
+    remove_existing_on_none: bool = False,
+    frequency: Optional[str] = None,
 ) -> None:
     """
-    Prompt the user for a cron frequency and configure a Fetchtastic cron job accordingly.
+    Configure a Fetchtastic cron job for the selected frequency.
 
-    If the chosen frequency is not "none", the function will install the Termux crond service first when requested and then create/update the cron job at the selected cadence. Existing cron entries are replaced by ``setup_cron_job`` only after prerequisites succeed. If the user selects "none", no cron job is configured; when ``remove_existing_on_none`` is True, the existing Fetchtastic schedule is removed intentionally.
+    When ``frequency`` is omitted, prompt the user for it. If the chosen
+    frequency is not "none", the function will install the Termux crond service
+    first when requested and then create/update the cron job at the selected
+    cadence. Existing cron entries are replaced by ``setup_cron_job`` only
+    after prerequisites succeed. If the user selects "none", no cron job is
+    configured; when ``remove_existing_on_none`` is True, the existing
+    Fetchtastic schedule is removed intentionally.
 
     Parameters:
         install_crond_needed (bool): If True, install and enable the Termux crond service before configuring the cron job.
         remove_existing_on_none (bool): If True, remove the existing Fetchtastic cron entry when the user explicitly selects "none".
+        frequency (Optional[str]): Preselected frequency; prompts when omitted.
     """
-    frequency = _prompt_for_cron_frequency()
+    if frequency is None:
+        frequency = _prompt_for_cron_frequency()
     if frequency != "none":
         if install_crond_needed:
             if install_crond() is False:
@@ -1680,9 +1699,11 @@ def _setup_automation(
                 # Don't show this message again since we already showed it earlier
                 pass
         elif is_termux():
-            # Termux: Ask about cron job and boot script individually
-            # Check if cron job already exists
+            # Termux: collect all cron and boot-script answers before mutating
+            # services or files so a cancellation cannot leave partial changes.
             cron_job_exists = check_cron_job_exists()
+            cron_prompt = False
+            cron_frequency: Optional[str]
             if cron_job_exists:
                 cron_prompt = _coerce_bool(
                     _safe_input(
@@ -1691,21 +1712,13 @@ def _setup_automation(
                     ),
                     default=False,
                 )
-                if cron_prompt:
-                    # Let setup_cron_job replace the existing entry only after
-                    # Termux service prerequisites succeed. This preserves the
-                    # working schedule if crond setup fails mid-reconfiguration.
-                    _configure_cron_job(
-                        install_crond_needed=True, remove_existing_on_none=True
-                    )
-                else:
-                    print("Cron job configuration left unchanged.")
+                cron_frequency = _prompt_for_cron_frequency() if cron_prompt else None
             else:
-                # Configure cron job
-                _configure_cron_job(install_crond_needed=True)
+                cron_frequency = _prompt_for_cron_frequency()
 
-            # Check if boot script already exists
             boot_script_exists = check_boot_script_exists()
+            boot_prompt = False
+            setup_boot = False
             if boot_script_exists:
                 boot_prompt = _coerce_bool(
                     _safe_input(
@@ -1714,18 +1727,7 @@ def _setup_automation(
                     ),
                     default=False,
                 )
-                if boot_prompt:
-                    # First, remove existing boot script
-                    remove_boot_script()
-                    print("Existing boot script removed for reconfiguration.")
-
-                    # Then set up new boot script
-                    setup_boot_script()
-                    print("Boot script has been reconfigured.")
-                else:
-                    print("Boot script configuration left unchanged.")
             else:
-                # Ask if the user wants to set up a boot script
                 boot_default = "yes"
                 setup_boot = _coerce_bool(
                     _safe_input(
@@ -1734,10 +1736,34 @@ def _setup_automation(
                     ),
                     default=True,
                 )
-                if setup_boot:
-                    setup_boot_script()
+
+            if cron_job_exists:
+                if cron_prompt:
+                    # Let setup_cron_job replace the existing entry only after
+                    # Termux service prerequisites succeed. This preserves the
+                    # working schedule if crond setup fails mid-reconfiguration.
+                    _configure_cron_job(
+                        install_crond_needed=True,
+                        remove_existing_on_none=True,
+                        frequency=cron_frequency,
+                    )
                 else:
-                    print("Boot script has not been set up.")
+                    print("Cron job configuration left unchanged.")
+            else:
+                _configure_cron_job(install_crond_needed=True, frequency=cron_frequency)
+
+            if boot_script_exists:
+                if boot_prompt:
+                    remove_boot_script()
+                    print("Existing boot script removed for reconfiguration.")
+                    setup_boot_script()
+                    print("Boot script has been reconfigured.")
+                else:
+                    print("Boot script configuration left unchanged.")
+            elif setup_boot:
+                setup_boot_script()
+            else:
+                print("Boot script has not been set up.")
 
         else:
             if not _crontab_available():
@@ -1757,15 +1783,7 @@ def _setup_automation(
                     default=False,
                 )
                 if cron_prompt:
-                    # First, remove existing cron jobs
-                    remove_cron_job()
-                    remove_reboot_cron_job()
-                    print("Existing cron jobs removed for reconfiguration.")
-
-                    # Configure cron job
-                    _configure_cron_job(install_crond_needed=False)
-
-                    # Ask if they want to set up a reboot cron job
+                    cron_frequency = _prompt_for_cron_frequency()
                     boot_default = "yes"
                     setup_reboot = _coerce_bool(
                         _safe_input(
@@ -1773,6 +1791,14 @@ def _setup_automation(
                             default=boot_default,
                         ),
                         default=True,
+                    )
+
+                    # All prompts for this branch are finished; mutate now.
+                    remove_cron_job()
+                    remove_reboot_cron_job()
+                    print("Existing cron jobs removed for reconfiguration.")
+                    _configure_cron_job(
+                        install_crond_needed=False, frequency=cron_frequency
                     )
                     if setup_reboot:
                         setup_reboot_cron_job()
@@ -1782,11 +1808,7 @@ def _setup_automation(
                 else:
                     print("Cron job configurations left unchanged.")
             else:
-                # No existing cron jobs, ask if they want to set them up
-                # Configure cron job
-                _configure_cron_job(install_crond_needed=False)
-
-                # Ask if they want to set up a reboot cron job
+                cron_frequency = _prompt_for_cron_frequency()
                 boot_default = "yes"
                 setup_reboot = _coerce_bool(
                     _safe_input(
@@ -1794,6 +1816,9 @@ def _setup_automation(
                         default=boot_default,
                     ),
                     default=True,
+                )
+                _configure_cron_job(
+                    install_crond_needed=False, frequency=cron_frequency
                 )
                 if setup_reboot:
                     setup_reboot_cron_job()
@@ -2367,9 +2392,6 @@ def run_setup(
         except OSError as e:
             print(f"Error creating config directory: {e}")
 
-    # Handle automation configuration
-    config = _setup_automation(config, is_partial_run, wants)
-
     # Handle notifications configuration
     if not is_partial_run or wants("notifications"):
         config = _setup_notifications(config)
@@ -2377,6 +2399,9 @@ def run_setup(
     # Handle GitHub token configuration
     if not is_partial_run or wants("github"):
         config = _setup_github(config)
+
+    # Handle automation last so all prompts finish before system mutations.
+    config = _setup_automation(config, is_partial_run, wants)
 
     normalize_client_app_config(config)
     _normalize_latest_symlink_config(config)
