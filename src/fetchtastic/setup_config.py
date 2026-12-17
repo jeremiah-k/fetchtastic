@@ -879,31 +879,37 @@ def _setup_downloads(
                     "Choose a, f, or b."
                 )
                 continue
-            if save_choice in valid_choices:
+            if save_choice not in valid_choices:
+                print("Invalid choice. Please enter a, f, d, m, or b.")
+                continue
+            if save_choice in ("a", "app", "c", "client", "d", "desktop"):
+                save_client_apps = True
+                save_firmware = False
+            elif save_choice == "f":
+                save_client_apps = False
+                save_firmware = True
+            elif save_choice in ("m", "multiple"):
+                save_client_apps = _coerce_bool(
+                    _safe_input(
+                        "Download client app releases? [y/n] (default: yes): ",
+                        default="y",
+                    ),
+                    default=True,
+                )
+                save_firmware = _coerce_bool(
+                    _safe_input(
+                        "Download firmware? [y/n] (default: yes): ", default="y"
+                    ),
+                    default=True,
+                )
+            else:
+                save_client_apps = True
+                save_firmware = True
+            if save_client_apps or save_firmware:
                 break
-            print("Invalid choice. Please enter a, f, d, m, or b.")
-
-        if save_choice in ("a", "app", "c", "client", "d", "desktop"):
-            save_client_apps = True
-            save_firmware = False
-        elif save_choice == "f":
-            save_client_apps = False
-            save_firmware = True
-        elif save_choice in ("m", "multiple"):
-            save_client_apps = _coerce_bool(
-                _safe_input(
-                    "Download client app releases? [y/n] (default: yes): ",
-                    default="y",
-                ),
-                default=True,
+            print(
+                "Setup needs at least one download type (client app assets or firmware). Choose a, f, or b."
             )
-            save_firmware = _coerce_bool(
-                _safe_input("Download firmware? [y/n] (default: yes): ", default="y"),
-                default=True,
-            )
-        else:
-            save_client_apps = True
-            save_firmware = True
     else:
         save_client_apps = _coerce_bool(config.get("SAVE_CLIENT_APPS", False))
         save_firmware = _coerce_bool(config.get("SAVE_FIRMWARE", False))

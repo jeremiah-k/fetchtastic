@@ -114,11 +114,12 @@ def test_normalize_client_app_config_coerces_non_list_asset_selection():
 
 @pytest.mark.configuration
 @pytest.mark.unit
-def test_setup_downloads_full_rejects_none_and_reprompts(mocker, capsys):
+@pytest.mark.parametrize("answers", [["n", "f"], ["m", "n", "n", "f"]])
+def test_setup_downloads_full_rejects_none_and_reprompts(mocker, capsys, answers):
     """Full setup offers no dead-end none choice; it explains and re-prompts."""
     from fetchtastic.setup_config import _setup_downloads
 
-    mocker.patch("builtins.input", side_effect=["n", "f"])
+    mocker.patch("builtins.input", side_effect=answers)
     mocker.patch(
         "fetchtastic.setup_config.menu_firmware.run_menu",
         return_value={"selected_assets": ["firmware-esp32.zip"]},
@@ -579,9 +580,10 @@ def test_is_fetchtastic_installed_via_pip_error(mock_run):
 def test_is_fetchtastic_installed_via_pipx_true(mock_run):
     """Test detection of pipx installation."""
     mock_run.return_value = MagicMock(stdout="/tmp/pipx/venvs", returncode=0)
-    with patch(
-        "fetchtastic.installation.sys.prefix", "/tmp/pipx/venvs/fetchtastic"
-    ), patch("fetchtastic.installation.shutil.which", return_value="/usr/bin/pipx"):
+    with (
+        patch("fetchtastic.installation.sys.prefix", "/tmp/pipx/venvs/fetchtastic"),
+        patch("fetchtastic.installation.shutil.which", return_value="/usr/bin/pipx"),
+    ):
         assert setup_config.is_fetchtastic_installed_via_pipx() is True
 
 
