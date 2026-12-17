@@ -557,6 +557,61 @@ def test_expand_apk_selected_patterns_treats_wildcard_fdroid_as_split():
     assert "app-fdroid-universal-release.apk" not in expanded
 
 
+@pytest.mark.core_downloads
+@pytest.mark.unit
+def test_expand_apk_selected_patterns_adds_foss_counterpart_for_fdroid():
+    """fdroid split patterns gain their foss counterpart across the upstream rename."""
+    from fetchtastic.utils import expand_apk_selected_patterns
+
+    expanded = expand_apk_selected_patterns(["app-fdroid-universal-release.apk"])
+
+    assert "app-fdroid-universal-release.apk" in expanded
+    assert "app-foss-universal-release.apk" in expanded
+
+
+@pytest.mark.core_downloads
+@pytest.mark.unit
+def test_expand_apk_selected_patterns_adds_fdroid_counterpart_for_foss():
+    """foss patterns gain fdroid counterparts and the legacy fallback chain."""
+    from fetchtastic.utils import expand_apk_selected_patterns
+
+    expanded = expand_apk_selected_patterns(["app-foss-universal-release.apk"])
+
+    assert "app-foss-universal-release.apk" in expanded
+    assert "app-fdroid-universal-release.apk" in expanded
+    assert "app-fdroid-release.apk" in expanded
+    assert "fdroidRelease.apk" in expanded
+
+
+@pytest.mark.core_downloads
+@pytest.mark.unit
+def test_expand_apk_selected_patterns_legacy_fdroid_reaches_foss_assets():
+    """Legacy fdroid selections expand to match foss-named release assets."""
+    from fetchtastic.utils import (
+        expand_apk_selected_patterns,
+        matches_selected_patterns,
+    )
+
+    expanded = expand_apk_selected_patterns(["fdroidRelease.apk"])
+
+    assert "app-foss-universal-release.apk" in expanded
+    assert matches_selected_patterns("app-foss-universal-release.apk", expanded) is True
+    assert (
+        matches_selected_patterns("app-fdroid-universal-release.apk", expanded) is True
+    )
+
+
+@pytest.mark.core_downloads
+@pytest.mark.unit
+def test_expand_apk_selected_patterns_leaves_google_patterns_alone():
+    """Google patterns gain no fdroid/foss compatibility entries."""
+    from fetchtastic.utils import expand_apk_selected_patterns
+
+    assert expand_apk_selected_patterns(["app-google-universal-release.apk"]) == [
+        "app-google-universal-release.apk"
+    ]
+
+
 def test_legacy_strip_version_numbers():
     """Directly test legacy normalization which preserves the separator before versions."""
     from fetchtastic.utils import legacy_strip_version_numbers

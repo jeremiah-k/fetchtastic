@@ -890,6 +890,33 @@ def test_should_download_asset_excluded(downloader):
     assert downloader.should_download_asset("app-fdroid-universal-release.apk") is False
 
 
+def test_should_download_asset_fdroid_selection_reaches_foss_assets(downloader):
+    """fdroid-named selections keep matching fdroid assets and reach foss assets."""
+    downloader.config["SELECTED_APP_ASSETS"] = ["app-fdroid-universal-release.apk"]
+    assert downloader.should_download_asset("app-fdroid-universal-release.apk") is True
+    assert downloader.should_download_asset("app-foss-universal-release.apk") is True
+    assert downloader.should_download_asset("app-foss-arm64-v8a-release.apk") is False
+    assert downloader.should_download_asset("app-google-universal-release.apk") is False
+
+
+def test_should_download_asset_foss_selection_reaches_fdroid_assets(downloader):
+    """foss-named selections match foss assets and legacy fdroid-named assets."""
+    downloader.config["SELECTED_APP_ASSETS"] = ["app-foss-universal-release.apk"]
+    assert downloader.should_download_asset("app-foss-universal-release.apk") is True
+    assert downloader.should_download_asset("app-fdroid-universal-release.apk") is True
+    assert downloader.should_download_asset("app-fdroid-arm64-v8a-release.apk") is False
+    assert downloader.should_download_asset("app-google-universal-release.apk") is False
+
+
+def test_should_download_asset_flavor_exclusion_covers_alias(downloader):
+    """An fdroid/foss exclusion blocks both spellings of the flavor."""
+    downloader.config["SELECTED_APP_ASSETS"] = ["*"]
+    downloader.config["EXCLUDE_PATTERNS"] = ["*fdroid*"]
+    assert downloader.should_download_asset("app-fdroid-universal-release.apk") is False
+    assert downloader.should_download_asset("app-foss-universal-release.apk") is False
+    assert downloader.should_download_asset("app-google-universal-release.apk") is True
+
+
 def test_download_app_symlink_target(downloader, tmp_path, mocker):
     downloads = tmp_path / "downloads"
     downloads.mkdir(parents=True)

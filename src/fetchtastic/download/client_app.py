@@ -61,6 +61,7 @@ from fetchtastic.log_utils import logger
 from fetchtastic.utils import (
     coerce_bool,
     expand_apk_selected_patterns,
+    expand_fdroid_flavor_patterns,
     extract_base_name,
     make_github_api_request,
     matches_selected_patterns,
@@ -94,7 +95,10 @@ _SNAPSHOT_COMMIT_SHA_RE = re.compile(r"\(([0-9a-f]{7,40})\)")
 # Semantic APK identity parsing for snapshot-aware asset matching.
 # Stable names: app-{flavor}-{abi}-release.apk, app-{flavor}-release.apk
 # Snapshot names: androidApp-{flavor}-{abi}-debug-{versionCode}.apk
-_SNAPSHOT_APK_FLAVORS = ("fdroid", "google")
+_SNAPSHOT_APK_FLAVORS = ("fdroid", "foss", "google")
+# Meshtastic-Android renamed the fdroid flavor to foss (rolling snapshots and
+# v2.8.6+ assets use foss names; releases through v2.8.5 keep fdroid names).
+_FLAVOR_ALIASES = {"fdroid": "foss"}
 _SNAPSHOT_APK_ABIS = ("arm64-v8a", "armeabi-v7a", "universal", "x86_64", "x86")
 _ABI_WILDCARD = "*"  # Sentinel for "any ABI" (glob metacharacter detected)
 
@@ -126,6 +130,10 @@ def _parse_apk_identity(name: str) -> ApkIdentity | None:
     Character-class patterns (``[...]``) are resolved via ``fnmatch`` against
     known ABIs so that ``app-fdroid-[u]niversal-release.apk`` narrows to
     universal rather than broadening to every ABI.
+
+    ``fdroid`` normalizes to the ``foss`` flavor: the upstream rename means a
+    ``fdroid`` pattern or asset and its ``foss`` counterpart share one identity,
+    so selections match assets from either naming generation.
     """
     lower = (name or "").lower()
     if not lower.endswith(".apk"):
@@ -133,9 +141,10 @@ def _parse_apk_identity(name: str) -> ApkIdentity | None:
     basename = lower.rsplit("/", 1)[-1]
     if basename in _LEGACY_GENERIC_APK_NAMES:
         return ApkIdentity(flavor="google", abi=None)
-    flavor = next((f for f in _SNAPSHOT_APK_FLAVORS if f in lower), None)
-    if flavor is None:
+    detected = next((f for f in _SNAPSHOT_APK_FLAVORS if f in lower), None)
+    if detected is None:
         return None
+    flavor = _FLAVOR_ALIASES.get(detected, detected)
     abi = next((a for a in _SNAPSHOT_APK_ABIS if a in lower), None)
     if abi is None and "[" in lower:
         abi = _resolve_character_class_abi(lower)
@@ -908,7 +917,11 @@ class MeshtasticClientAppDownloader(BaseDownloader):
         exclude = self._get_exclude_patterns()
         if not exclude:
             return False
-        return any(fnmatch.fnmatch(asset_name.lower(), pat.lower()) for pat in exclude)
+        lowered_name = asset_name.lower()
+        return any(
+            fnmatch.fnmatch(lowered_name, pat.lower())
+            for pat in expand_fdroid_flavor_patterns(exclude)
+        )
 
     def should_download_asset(self, asset_name: str) -> bool:
         raw_selected = self.config.get("SELECTED_APP_ASSETS")

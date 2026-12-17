@@ -42,16 +42,30 @@ _SNAPSHOT_VARIANTS = [
 ]
 
 
-def _snapshot_asset_names(vc: int = 29321447) -> list[str]:
+# foss-named variants: upstream Meshtastic-Android renamed fdroid to foss
+_FOSS_SNAPSHOT_VARIANTS = [
+    ("foss", "arm64-v8a"),
+    ("foss", "armeabi-v7a"),
+    ("foss", "universal"),
+]
+
+
+def _snapshot_asset_names(
+    vc: int = 29321447, variants: list[tuple[str, str]] | None = None
+) -> list[str]:
     return [
         f"androidApp-{flavor}-{abi}-debug-{vc}.apk"
-        for flavor, abi in _SNAPSHOT_VARIANTS
+        for flavor, abi in (variants or _SNAPSHOT_VARIANTS)
     ]
 
 
-def _make_snapshot_release(vc: int = 29321447, sha: str = "abc123def") -> Release:
+def _make_snapshot_release(
+    vc: int = 29321447,
+    sha: str = "abc123def",
+    variants: list[tuple[str, str]] | None = None,
+) -> Release:
     """Build a Release that mimics the rolling 'snapshot' tag."""
-    asset_names = _snapshot_asset_names(vc)
+    asset_names = _snapshot_asset_names(vc, variants)
     assets = [
         Asset(
             name=name,
@@ -809,6 +823,91 @@ def test_stable_google_does_not_select_arm64(tmp_path, cache_manager):
     for asset in selected:
         assert "arm64-v8a" not in asset.name
         assert "armeabi-v7a" not in asset.name
+
+
+def test_stable_fdroid_pattern_selects_foss_snapshot_universal(tmp_path, cache_manager):
+    """app-fdroid-universal-release.apk selects the foss-named snapshot universal."""
+    config = {
+        "DOWNLOAD_DIR": str(tmp_path / "downloads"),
+        "SAVE_CLIENT_APPS": True,
+        "SELECTED_APP_ASSETS": ["app-fdroid-universal-release.apk"],
+        "CHECK_APP_SNAPSHOTS": True,
+        "EXCLUDE_PATTERNS": [],
+    }
+    dl = MeshtasticClientAppDownloader(config, cache_manager)
+    release = _make_snapshot_release(vc=100, variants=_FOSS_SNAPSHOT_VARIANTS)
+    selected = dl.get_selected_snapshot_assets(release)
+    assert [asset.name for asset in selected] == [
+        "androidApp-foss-universal-debug-100.apk"
+    ]
+
+
+def test_fdroid_snapshot_pattern_selects_foss_universal(tmp_path, cache_manager):
+    """androidApp-fdroid-universal-debug-*.apk keeps ABI narrowing on foss assets."""
+    config = {
+        "DOWNLOAD_DIR": str(tmp_path / "downloads"),
+        "SAVE_CLIENT_APPS": True,
+        "SELECTED_APP_ASSETS": ["androidApp-fdroid-universal-debug-*.apk"],
+        "CHECK_APP_SNAPSHOTS": True,
+        "EXCLUDE_PATTERNS": [],
+    }
+    dl = MeshtasticClientAppDownloader(config, cache_manager)
+    release = _make_snapshot_release(vc=100, variants=_FOSS_SNAPSHOT_VARIANTS)
+    selected = dl.get_selected_snapshot_assets(release)
+    assert [asset.name for asset in selected] == [
+        "androidApp-foss-universal-debug-100.apk"
+    ]
+
+
+def test_stable_foss_pattern_selects_foss_snapshot_universal(tmp_path, cache_manager):
+    """app-foss-universal-release.apk selects foss-named snapshot universal only."""
+    config = {
+        "DOWNLOAD_DIR": str(tmp_path / "downloads"),
+        "SAVE_CLIENT_APPS": True,
+        "SELECTED_APP_ASSETS": ["app-foss-universal-release.apk"],
+        "CHECK_APP_SNAPSHOTS": True,
+        "EXCLUDE_PATTERNS": [],
+    }
+    dl = MeshtasticClientAppDownloader(config, cache_manager)
+    release = _make_snapshot_release(vc=100, variants=_FOSS_SNAPSHOT_VARIANTS)
+    selected = dl.get_selected_snapshot_assets(release)
+    assert [asset.name for asset in selected] == [
+        "androidApp-foss-universal-debug-100.apk"
+    ]
+
+
+def test_stable_foss_pattern_selects_legacy_fdroid_snapshot(tmp_path, cache_manager):
+    """app-foss-universal-release.apk reaches fdroid-named assets, skips Google."""
+    config = {
+        "DOWNLOAD_DIR": str(tmp_path / "downloads"),
+        "SAVE_CLIENT_APPS": True,
+        "SELECTED_APP_ASSETS": ["app-foss-universal-release.apk"],
+        "CHECK_APP_SNAPSHOTS": True,
+        "EXCLUDE_PATTERNS": [],
+    }
+    dl = MeshtasticClientAppDownloader(config, cache_manager)
+    release = _make_snapshot_release(vc=100)
+    selected = dl.get_selected_snapshot_assets(release)
+    assert [asset.name for asset in selected] == [
+        "androidApp-fdroid-universal-debug-100.apk"
+    ]
+
+
+def test_foss_wildcard_selects_all_foss_snapshot_abis(tmp_path, cache_manager):
+    """*foss*.apk selects every foss-named snapshot ABI."""
+    config = {
+        "DOWNLOAD_DIR": str(tmp_path / "downloads"),
+        "SAVE_CLIENT_APPS": True,
+        "SELECTED_APP_ASSETS": ["*foss*.apk"],
+        "CHECK_APP_SNAPSHOTS": True,
+        "EXCLUDE_PATTERNS": [],
+    }
+    dl = MeshtasticClientAppDownloader(config, cache_manager)
+    release = _make_snapshot_release(vc=100, variants=_FOSS_SNAPSHOT_VARIANTS)
+    selected = dl.get_selected_snapshot_assets(release)
+    assert len(selected) == 3
+    assert all("foss" in asset.name for asset in selected)
+    assert all("google" not in asset.name for asset in selected)
 
 
 def test_wildcard_apk_selects_all_snapshot_apks(tmp_path, cache_manager):
