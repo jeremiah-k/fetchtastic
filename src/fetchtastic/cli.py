@@ -862,8 +862,14 @@ def run_clean() -> None:
 
     # Remove cron job entries (non-Windows platforms)
     if platform.system() != "Windows":
-        setup_config.remove_cron_job()
-        setup_config.remove_reboot_cron_job()
+        if setup_config.remove_cron_job() is False:
+            log_utils.logger.warning(
+                "Failed to remove Fetchtastic cron job; check your crontab."
+            )
+        if setup_config.remove_reboot_cron_job() is False:
+            log_utils.logger.warning(
+                "Failed to remove Fetchtastic reboot cron job; check your crontab."
+            )
 
     # Remove boot script if exists (Termux-specific)
     boot_script = os.path.expanduser("~/.termux/boot/fetchtastic.sh")

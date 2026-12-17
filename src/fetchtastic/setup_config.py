@@ -1582,8 +1582,8 @@ def _configure_cron_job(
         setup_cron_job(frequency)
     else:
         if remove_existing_on_none:
-            remove_cron_job()
-            print("Existing cron job removed.")
+            if remove_cron_job():
+                print("Existing cron job removed.")
         print("Cron job has not been set up.")
 
 
@@ -1805,9 +1805,12 @@ def _setup_automation(
                     )
                     if setup_reboot:
                         setup_reboot_cron_job()
-                    else:
-                        remove_reboot_cron_job()
+                    elif remove_reboot_cron_job():
                         print("Reboot cron job will not be set up.")
+                    else:
+                        print(
+                            "Failed to remove reboot cron job; it may still run on system startup."
+                        )
                 else:
                     print("Cron job configurations left unchanged.")
             else:
@@ -3240,6 +3243,65 @@ def _resolve_fetchtastic_executable() -> Optional[str]:
     return None
 
 
+def _read_crontab_entries(crontab_path: str) -> Optional[str]:
+    """Read crontab text, or return None when it cannot be read safely."""
+    try:
+        result = subprocess.run(
+            [crontab_path, "-l"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=CRON_COMMAND_TIMEOUT_SECONDS,
+        )
+    except (subprocess.SubprocessError, OSError, UnicodeError) as exc:
+        logger.error("Error reading crontab: %s", exc)
+        return None
+    if result.returncode == 0:
+        return result.stdout.strip()
+    stderr = result.stderr.strip() if isinstance(result.stderr, str) else ""
+    if (
+        result.returncode == 1
+        and not result.stdout.strip()
+        and "no crontab for " in stderr
+    ):
+        return ""
+    logger.error("Could not read current crontab; leaving it unchanged")
+    return None
+
+
+def _write_crontab_entries(crontab_path: str, content: str) -> Optional[int]:
+    """Write crontab text and return exit status, killing a timed-out child."""
+    process: Optional[subprocess.Popen[str]] = None
+    try:
+        process = subprocess.Popen(
+            [crontab_path, "-"],
+            stdin=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+        )
+        process.communicate(input=content, timeout=CRON_COMMAND_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except (subprocess.SubprocessError, OSError):
+                pass
+        logger.error("Timed out updating crontab")
+        return None
+    except (subprocess.SubprocessError, OSError, UnicodeError) as exc:
+        logger.error("An error occurred while updating the crontab: %s", exc)
+        return None
+    return process.returncode if process is not None else None
+
+
 @cron_command_required
 def setup_cron_job(frequency: str = "hourly", *, crontab_path: str = "crontab") -> None:
     """
@@ -3268,86 +3330,55 @@ def setup_cron_job(frequency: str = "hourly", *, crontab_path: str = "crontab") 
     cron_schedule = schedule_info["schedule"]
     frequency_desc = schedule_info["desc"]
 
-    try:
-        # Use the pre-validated crontab path
-        result = subprocess.run(
-            [crontab_path, "-l"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env={**os.environ, "LC_ALL": "C"},
-            timeout=CRON_COMMAND_TIMEOUT_SECONDS,  # Add timeout to prevent hanging
-        )
-        if result.returncode == 0:
-            existing_cron = result.stdout.strip()
-        elif (
-            result.returncode == 1
-            and not result.stdout.strip()
-            and isinstance(result.stderr, str)
-            and result.stderr.strip().startswith("no crontab for ")
-        ):
-            existing_cron = ""
-        else:
-            logger.error("Could not read current crontab; leaving it unchanged")
-            return
-
-        # Remove existing Fetchtastic cron jobs (excluding @reboot ones)
-        cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
-        cron_lines = [
-            line
-            for line in cron_lines
-            if not (
-                ("# fetchtastic" in line or "fetchtastic download" in line)
-                and not line.strip().startswith("@reboot")
-            )
-        ]
-
-        # Always use an absolute executable path. Cron has a deliberately
-        # minimal PATH; this is essential on Termux where uv or pipx
-        # install normally places the shim in ~/.local/bin while cronie's
-        # compiled default PATH contains only $PREFIX/bin.
-        fetchtastic_path = _resolve_fetchtastic_executable()
-        if not fetchtastic_path:
-            print("Error: fetchtastic executable not found for cron automation.")
-            return
-        cron_lines.append(
-            f"{cron_schedule} {shlex.quote(fetchtastic_path)} download  # fetchtastic"
-        )
-
-        # Join cron lines
-        new_cron = "\n".join(cron_lines)
-
-        # Ensure new_cron ends with a newline
-        if not new_cron.endswith("\n"):
-            new_cron += "\n"
-
-        # Update crontab
-        try:
-            process = subprocess.Popen(
-                [crontab_path, "-"],
-                stdin=subprocess.PIPE,
-                text=True,
-            )
-            process.communicate(
-                input=new_cron, timeout=CRON_COMMAND_TIMEOUT_SECONDS
-            )  # Add timeout to prevent hanging
-            if process.returncode != 0:
-                logger.error(
-                    "Failed to install cron job: crontab exited with status %s",
-                    process.returncode,
-                )
-                return
-            print(f"Cron job added to run Fetchtastic {frequency_desc}.")
-        except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError) as e:
-            logger.error(f"An error occurred while setting up the cron job: {e}")
-
-    except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError) as e:
-        logger.error(f"Error reading crontab: {e}")
+    existing_cron = _read_crontab_entries(crontab_path)
+    if existing_cron is None:
         return
+
+    # Remove existing Fetchtastic cron jobs (excluding @reboot ones)
+    cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
+    cron_lines = [
+        line
+        for line in cron_lines
+        if not (
+            ("# fetchtastic" in line or "fetchtastic download" in line)
+            and not line.strip().startswith("@reboot")
+        )
+    ]
+
+    # Always use an absolute executable path. Cron has a deliberately
+    # minimal PATH; this is essential on Termux where uv or pipx
+    # install normally places the shim in ~/.local/bin while cronie's
+    # compiled default PATH contains only $PREFIX/bin.
+    fetchtastic_path = _resolve_fetchtastic_executable()
+    if not fetchtastic_path:
+        print("Error: fetchtastic executable not found for cron automation.")
+        return
+    cron_lines.append(
+        f"{cron_schedule} {shlex.quote(fetchtastic_path)} download  # fetchtastic"
+    )
+
+    # Join cron lines
+    new_cron = "\n".join(cron_lines)
+
+    # Ensure new_cron ends with a newline
+    if not new_cron.endswith("\n"):
+        new_cron += "\n"
+
+    # Update crontab
+    returncode = _write_crontab_entries(crontab_path, new_cron)
+    if returncode is None:
+        return
+    if returncode != 0:
+        logger.error(
+            "Failed to install cron job: crontab exited with status %s",
+            returncode,
+        )
+        return
+    print(f"Cron job added to run Fetchtastic {frequency_desc}.")
 
 
 @cron_command_required
-def remove_cron_job(*, crontab_path: str = "crontab") -> None:
+def remove_cron_job(*, crontab_path: str = "crontab") -> bool:
     """
     Remove Fetchtastic's non-@reboot cron entries from the current user's crontab.
 
@@ -3359,51 +3390,40 @@ def remove_cron_job(*, crontab_path: str = "crontab") -> None:
     # Skip cron job removal on Windows
     if platform.system() == "Windows":
         print("Cron jobs are not supported on Windows.")
-        return
+        return True
 
-    try:
-        result = subprocess.run(
-            [crontab_path, "-l"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=CRON_COMMAND_TIMEOUT_SECONDS,
+    existing_cron = _read_crontab_entries(crontab_path)
+    if existing_cron is None:
+        return False
+    if not existing_cron:
+        return True
+
+    # Remove existing Fetchtastic cron jobs (excluding @reboot)
+    cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
+    cron_lines = [
+        line
+        for line in cron_lines
+        if not (
+            ("# fetchtastic" in line or "fetchtastic download" in line)
+            and not line.strip().startswith("@reboot")
         )
-        if result.returncode == 0:
-            existing_cron = result.stdout.strip()
-            # Remove existing Fetchtastic cron jobs (excluding @reboot)
-            cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
-            cron_lines = [
-                line
-                for line in cron_lines
-                if not (
-                    ("# fetchtastic" in line or "fetchtastic download" in line)
-                    and not line.strip().startswith("@reboot")
-                )
-            ]
-            # Join cron lines
-            new_cron = "\n".join(cron_lines)
-            # Ensure new_cron ends with a newline
-            if not new_cron.endswith("\n"):
-                new_cron += "\n"
-            try:
-                process = subprocess.Popen(
-                    [crontab_path, "-"],
-                    stdin=subprocess.PIPE,
-                    text=True,
-                )
-                process.communicate(
-                    input=new_cron, timeout=CRON_COMMAND_TIMEOUT_SECONDS
-                )
-                print("Daily cron job removed.")
-            except (
-                subprocess.SubprocessError,
-                subprocess.TimeoutExpired,
-                OSError,
-            ) as exc:
-                logger.error(f"An error occurred while removing the cron job: {exc}")
-    except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError) as exc:
-        logger.error(f"An error occurred while removing the cron job: {exc}")
+    ]
+    # Join cron lines
+    new_cron = "\n".join(cron_lines)
+    # Ensure new_cron ends with a newline
+    if not new_cron.endswith("\n"):
+        new_cron += "\n"
+    returncode = _write_crontab_entries(crontab_path, new_cron)
+    if returncode is None:
+        return False
+    if returncode != 0:
+        logger.error(
+            "Failed to remove cron job: crontab exited with status %s",
+            returncode,
+        )
+        return False
+    print("Daily cron job removed.")
+    return True
 
 
 def setup_boot_script() -> None:
@@ -3420,12 +3440,6 @@ def setup_boot_script() -> None:
     if not fetchtastic_path:
         print("Error: fetchtastic executable not found for Termux boot automation.")
         return
-    if not os.path.exists(boot_dir):
-        os.makedirs(boot_dir)
-        print("Created the Termux:Boot directory.")
-        print(
-            "Please install Termux:Boot from F-Droid and run it once to enable boot scripts."
-        )
     # Stage the replacement beside the existing script. Do not truncate a
     # working boot script if writing or replacing the new one fails.
     prefix = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
@@ -3433,6 +3447,12 @@ def setup_boot_script() -> None:
     quoted_start_services = shlex.quote(start_services)
     temp_path = None
     try:
+        if not os.path.exists(boot_dir):
+            os.makedirs(boot_dir)
+            print("Created the Termux:Boot directory.")
+            print(
+                "Please install Termux:Boot from F-Droid and run it once to enable boot scripts."
+            )
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
@@ -3484,81 +3504,52 @@ def setup_reboot_cron_job(*, crontab_path: str = "crontab") -> None:
         print("Cron jobs are not supported on Windows.")
         return
 
-    try:
-        # Get current crontab entries
-        result = subprocess.run(
-            [crontab_path, "-l"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env={**os.environ, "LC_ALL": "C"},
-            timeout=CRON_COMMAND_TIMEOUT_SECONDS,
+    existing_cron = _read_crontab_entries(crontab_path)
+    if existing_cron is None:
+        return
+
+    # Remove existing @reboot Fetchtastic cron jobs
+    cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
+    cron_lines = [
+        line
+        for line in cron_lines
+        if not (
+            ("# fetchtastic" in line or "fetchtastic download" in line)
+            and line.strip().startswith("@reboot")
         )
-        if result.returncode == 0:
-            existing_cron = result.stdout.strip()
-        elif (
-            result.returncode == 1
-            and not result.stdout.strip()
-            and isinstance(result.stderr, str)
-            and result.stderr.strip().startswith("no crontab for ")
-        ):
-            existing_cron = ""
-        else:
-            logger.error("Could not read current crontab; leaving it unchanged")
-            return
+    ]
 
-        # Remove existing @reboot Fetchtastic cron jobs
-        cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
-        cron_lines = [
-            line
-            for line in cron_lines
-            if not (
-                ("# fetchtastic" in line or "fetchtastic download" in line)
-                and line.strip().startswith("@reboot")
-            )
-        ]
+    # Add new @reboot cron job
+    fetchtastic_path = _resolve_fetchtastic_executable()
+    if not fetchtastic_path:
+        print("Error: fetchtastic executable not found in PATH.")
+        return
+    cron_lines.append(
+        f"@reboot {shlex.quote(fetchtastic_path)} download  # fetchtastic"
+    )
 
-        # Add new @reboot cron job
-        fetchtastic_path = _resolve_fetchtastic_executable()
-        if not fetchtastic_path:
-            print("Error: fetchtastic executable not found in PATH.")
-            return
-        cron_lines.append(
-            f"@reboot {shlex.quote(fetchtastic_path)} download  # fetchtastic"
+    # Join cron lines
+    new_cron = "\n".join(cron_lines)
+
+    # Ensure new_cron ends with a newline
+    if not new_cron.endswith("\n"):
+        new_cron += "\n"
+
+    # Update crontab
+    returncode = _write_crontab_entries(crontab_path, new_cron)
+    if returncode is None:
+        return
+    if returncode != 0:
+        logger.error(
+            "Failed to install reboot cron job: crontab exited with status %s",
+            returncode,
         )
-
-        # Join cron lines
-        new_cron = "\n".join(cron_lines)
-
-        # Ensure new_cron ends with a newline
-        if not new_cron.endswith("\n"):
-            new_cron += "\n"
-
-        # Update crontab
-        try:
-            process = subprocess.Popen(
-                [crontab_path, "-"],
-                stdin=subprocess.PIPE,
-                text=True,
-            )
-            process.communicate(input=new_cron, timeout=CRON_COMMAND_TIMEOUT_SECONDS)
-            if process.returncode != 0:
-                logger.error(
-                    "Failed to install reboot cron job: crontab exited with status %s",
-                    process.returncode,
-                )
-                return
-            print("Reboot cron job added to run Fetchtastic on system startup.")
-        except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError) as exc:
-            logger.error(
-                f"An error occurred while setting up the reboot cron job: {exc}"
-            )
-    except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError) as exc:
-        logger.error(f"An error occurred while setting up the reboot cron job: {exc}")
+        return
+    print("Reboot cron job added to run Fetchtastic on system startup.")
 
 
 @cron_command_required
-def remove_reboot_cron_job(*, crontab_path: str = "crontab") -> None:
+def remove_reboot_cron_job(*, crontab_path: str = "crontab") -> bool:
     """
     Remove any @reboot cron entries that invoke or are labeled for Fetchtastic.
 
@@ -3570,54 +3561,40 @@ def remove_reboot_cron_job(*, crontab_path: str = "crontab") -> None:
     # Skip cron job removal on Windows
     if platform.system() == "Windows":
         print("Cron jobs are not supported on Windows.")
-        return
+        return True
 
-    try:
-        # Get current crontab entries
-        result = subprocess.run(
-            [crontab_path, "-l"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=CRON_COMMAND_TIMEOUT_SECONDS,
+    existing_cron = _read_crontab_entries(crontab_path)
+    if existing_cron is None:
+        return False
+    if not existing_cron:
+        return True
+
+    # Remove existing @reboot Fetchtastic cron jobs
+    cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
+    cron_lines = [
+        line
+        for line in cron_lines
+        if not (
+            ("# fetchtastic" in line or "fetchtastic download" in line)
+            and line.strip().startswith("@reboot")
         )
-        if result.returncode == 0:
-            existing_cron = result.stdout.strip()
-            # Remove existing @reboot Fetchtastic cron jobs
-            cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
-            cron_lines = [
-                line
-                for line in cron_lines
-                if not (
-                    ("# fetchtastic" in line or "fetchtastic download" in line)
-                    and line.strip().startswith("@reboot")
-                )
-            ]
-            # Join cron lines
-            new_cron = "\n".join(cron_lines)
-            # Ensure new_cron ends with a newline
-            if not new_cron.endswith("\n"):
-                new_cron += "\n"
-            try:
-                process = subprocess.Popen(
-                    [crontab_path, "-"],
-                    stdin=subprocess.PIPE,
-                    text=True,
-                )
-                process.communicate(
-                    input=new_cron, timeout=CRON_COMMAND_TIMEOUT_SECONDS
-                )
-                print("Reboot cron job removed.")
-            except (
-                subprocess.SubprocessError,
-                subprocess.TimeoutExpired,
-                OSError,
-            ) as exc:
-                logger.error(
-                    f"An error occurred while removing the reboot cron job: {exc}"
-                )
-    except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError) as exc:
-        logger.error(f"An error occurred while removing the reboot cron job: {exc}")
+    ]
+    # Join cron lines
+    new_cron = "\n".join(cron_lines)
+    # Ensure new_cron ends with a newline
+    if not new_cron.endswith("\n"):
+        new_cron += "\n"
+    returncode = _write_crontab_entries(crontab_path, new_cron)
+    if returncode is None:
+        return False
+    if returncode != 0:
+        logger.error(
+            "Failed to remove reboot cron job: crontab exited with status %s",
+            returncode,
+        )
+        return False
+    print("Reboot cron job removed.")
+    return True
 
 
 @cron_check_command_required

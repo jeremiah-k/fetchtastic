@@ -1092,6 +1092,32 @@ def test_setup_automation_linux_reconfigure_no_reboot(mocker):
 
 @pytest.mark.configuration
 @pytest.mark.unit
+def test_setup_automation_linux_reconfigure_reboot_removal_failure(mocker, capsys):
+    """Linux reconfiguration reports when removing the reboot cron entry fails."""
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch("fetchtastic.setup_config.is_termux", return_value=False)
+    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
+    mocker.patch("fetchtastic.setup_config.check_cron_job_exists", return_value=True)
+    mocker.patch(
+        "fetchtastic.setup_config.check_any_cron_jobs_exist", return_value=True
+    )
+    mocker.patch("builtins.input", side_effect=["y", "h", "n"])
+    mock_remove_reboot = mocker.patch(
+        "fetchtastic.setup_config.remove_reboot_cron_job", return_value=False
+    )
+    mock_setup_cron = mocker.patch("fetchtastic.setup_config.setup_cron_job")
+
+    setup_config._setup_automation({}, False, lambda _: True)
+    output = capsys.readouterr().out
+
+    mock_remove_reboot.assert_called_once()
+    mock_setup_cron.assert_called_once_with("hourly")
+    assert "Reboot cron job will not be set up." not in output
+    assert "Failed to remove reboot cron job" in output
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
 def test_setup_automation_linux_cancel_before_prompt_mutations(mocker, capsys):
     """Ctrl+C during Linux cron reconfiguration prompts leaves cron untouched."""
     mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
