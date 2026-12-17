@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 import requests  # type: ignore[import-untyped]
 
 from fetchtastic.constants import (
+    BOOTLOADERS_DIR_NAME,
     DEFAULT_ADD_CHANNEL_SUFFIXES_TO_DIRECTORIES,
     DEFAULT_CHECK_FIRMWARE_NIGHTLIES,
     DEFAULT_CHUNK_SIZE,
@@ -1414,8 +1415,8 @@ class FirmwareReleaseDownloader(BaseDownloader):
         match that keep set, cleanup is conservative: only stale release bases recorded
         in Fetchtastic release history are eligible for removal, while untracked local
         directories and retained alternate layouts without a canonical directory are
-        preserved. Special directories "prerelease", "nightlies", and "repo-dls" are
-        always preserved.
+        preserved. Special directories "prerelease", "nightlies", "repo-dls", and
+        legacy nested "bootloaders" are always preserved.
 
         Parameters:
             keep_limit (int): Maximum number of most-recent version directories to retain;
@@ -1594,6 +1595,7 @@ class FirmwareReleaseDownloader(BaseDownloader):
                         FIRMWARE_NIGHTLIES_DIR_NAME,
                         LATEST_POINTER_NAME,
                         REPO_DOWNLOADS_DIR,
+                        BOOTLOADERS_DIR_NAME,
                     }
                 }
 
@@ -1635,6 +1637,7 @@ class FirmwareReleaseDownloader(BaseDownloader):
                         FIRMWARE_PRERELEASES_DIR_NAME,
                         FIRMWARE_NIGHTLIES_DIR_NAME,
                         REPO_DOWNLOADS_DIR,
+                        BOOTLOADERS_DIR_NAME,
                     }:
                         continue
                     if entry.name == LATEST_POINTER_NAME:

@@ -197,6 +197,7 @@ def test_run_clean_managed_file_filtering(mocker):
         "firmware-rak4631.zip",  # Managed by extension pattern
         "personal_file.txt",  # Unmanaged
         "firmware",  # Managed directory
+        "bootloaders",  # Managed directory
         "documents",  # Unmanaged directory
     ]
 
@@ -216,7 +217,11 @@ def test_run_clean_managed_file_filtering(mocker):
         entry.is_file.return_value = (
             entry_name.endswith(".yaml") or ".zip" in entry_name
         )
-        entry.is_dir.return_value = entry_name in {"firmware", "documents"}
+        entry.is_dir.return_value = entry_name in {
+            "firmware",
+            "bootloaders",
+            "documents",
+        }
         scandir_entries.append(entry)
 
     mocker.patch(
@@ -228,7 +233,8 @@ def test_run_clean_managed_file_filtering(mocker):
     )
     mocker.patch(
         "os.path.isdir",
-        side_effect=lambda path: os.path.basename(path) in {"firmware", "documents"},
+        side_effect=lambda path: os.path.basename(path)
+        in {"firmware", "bootloaders", "documents"},
     )
     mocker.patch(
         "os.path.isfile",
@@ -267,8 +273,9 @@ def test_run_clean_managed_file_filtering(mocker):
     assert "/path/to/config" in removed_files  # Config file is always removed
     assert "/path/to/old_config" in removed_files  # Old config is always removed
 
-    # Should remove managed firmware directory
+    # Should remove managed firmware and bootloader directories
     assert "/test/base/firmware" in removed_dirs
+    assert "/test/base/bootloaders" in removed_dirs
 
     # Should NOT remove personal files and unmanaged directories
     assert not any("personal_file.txt" in f for f in removed_files)

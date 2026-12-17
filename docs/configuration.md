@@ -102,7 +102,7 @@ Use `SELECTED_APP_ASSETS` for new configs. It is the authoritative client app se
 
 ### nRF52 Bootloader Releases
 
-When `CHECK_BOOTLOADERS` is enabled (or `fetchtastic download --bootloaders` is passed for one run), Fetchtastic consumes the Meshtastic maintenance manifest at `https://api.meshtastic.org/resource/maintenanceUf2`, which describes the current release of the Meshtastic-maintained [nRF52_Bootloader](https://github.com/meshtastic/nRF52_Bootloader) fork. For each of your selected firmware targets that the manifest lists as supported, Fetchtastic downloads two verified assets into `firmware/bootloaders/<tag>/`:
+When `CHECK_BOOTLOADERS` is enabled (or `fetchtastic download --bootloaders` is passed for one run), Fetchtastic consumes the Meshtastic maintenance manifest at `https://api.meshtastic.org/resource/maintenanceUf2`, which describes the current release of the Meshtastic-maintained [nRF52_Bootloader](https://github.com/meshtastic/nRF52_Bootloader) fork. For each of your selected firmware targets that the manifest lists as supported, Fetchtastic downloads two verified assets into `bootloaders/<tag>/` beside `firmware/`:
 
 - `update-<slug>_bootloader-<tag>_nosd.uf2` — the drag-and-drop UF2 bootloader update image
 - `<slug>_bootloader-<tag>_s140_<softDevice>.zip` — the BLE DFU package

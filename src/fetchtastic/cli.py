@@ -312,8 +312,8 @@ def main() -> None:
         dest="bootloaders",
         action="store_true",
         help="Also check for and download nRF52 bootloader releases for the "
-        "selected firmware targets (opt-in; stored under "
-        "firmware/bootloaders/). Persist the behavior by setting "
+        "selected firmware targets (opt-in; stored under bootloaders/ "
+        "beside firmware/). Persist the behavior by setting "
         "CHECK_BOOTLOADERS: true in fetchtastic.yaml.",
     )
 
