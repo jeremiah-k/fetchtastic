@@ -28,6 +28,7 @@ from fetchtastic.constants import (
     DEFAULT_APP_VERSIONS_TO_KEEP,
     DEFAULT_CHECK_APP_PRERELEASES,
     DEFAULT_CHECK_APP_SNAPSHOTS,
+    DEFAULT_CHECK_BOOTLOADERS,
     DEFAULT_CHECK_FIRMWARE_NIGHTLIES,
     DEFAULT_CREATE_LATEST_SYMLINKS,
 )
@@ -1238,6 +1239,7 @@ def _setup_firmware(
             - EXCLUDE_PATTERNS: list of patterns to exclude from extraction
             - CHECK_PRERELEASES: whether to check for pre-release firmware
             - SELECTED_PRERELEASE_ASSETS: list of asset patterns selected for pre-release downloads
+            - CHECK_BOOTLOADERS: whether to opt in to nRF52 bootloader downloads
     """
 
     # --- Stable Firmware Releases ---
@@ -1503,6 +1505,29 @@ def _setup_firmware(
         else:
             print("Invalid value — keeping current value. Minimum is 1.")
             config["FIRMWARE_NIGHTLY_VERSIONS_TO_KEEP"] = parsed_current
+
+    # --- nRF52 Bootloader Releases ---
+    print("\n--- nRF52 Bootloader Releases ---")
+    bootloaders_current = _coerce_bool(
+        config.get("CHECK_BOOTLOADERS", DEFAULT_CHECK_BOOTLOADERS)
+    )
+    if sys.stdin.isatty():
+        bootloaders_default = "yes" if bootloaders_current else "no"
+        bootloaders_input = _safe_input(
+            "\nWould you like to check for and download nRF52 bootloader releases "
+            f"for your selected boards? [y/n] (default: {bootloaders_default}): ",
+            default=bootloaders_default,
+        )
+        config["CHECK_BOOTLOADERS"] = _coerce_bool(
+            bootloaders_input, default=bootloaders_current
+        )
+    else:
+        config["CHECK_BOOTLOADERS"] = bootloaders_current
+    if config["CHECK_BOOTLOADERS"]:
+        print(
+            "Bootloader targets are matched from your firmware selection and "
+            "extraction board patterns."
+        )
 
     return config
 

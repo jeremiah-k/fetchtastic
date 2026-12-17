@@ -439,3 +439,29 @@ def test_download_without_flag_leaves_bootloaders_off(tmp_path) -> None:
     args = SimpleNamespace(clear_cache=False, force_download=False, bootloaders=False)
     fetchtastic_cli._handle_download_subcommand(args, integration, config)
     assert "CHECK_BOOTLOADERS" not in integration.received["config"]
+
+
+@pytest.mark.parametrize("key", ["SELECTED_FIRMWARE_ASSETS", "EXTRACT_PATTERNS"])
+def test_invalid_selection_fails_check_before_manifest_fetch(tmp_path, mocker, key):
+    config = make_config(tmp_path, **{key: ["rak4631", 42]})
+    request = mocker.patch("requests.Session.request")
+    orchestrator = make_orchestrator(tmp_path, config)
+    orchestrator._process_bootloaders()
+    assert orchestrator.bootloader_run_state is BootloaderRunState.CHECK_FAILED
+    request.assert_not_called()
+    assert not orchestrator.download_results
+
+
+@pytest.mark.parametrize(
+    "state", [BootloaderRunState.CHECK_FAILED, BootloaderRunState.INCOMPLETE]
+)
+def test_pipeline_debug_summary_does_not_report_failed_bootloader_check_up_to_date(
+    tmp_path, mocker, state
+):
+    orchestrator = make_orchestrator(tmp_path, make_config(tmp_path))
+    orchestrator.bootloader_run_state = state
+    debug = mocker.patch("fetchtastic.download.orchestrator.logger.debug")
+    orchestrator._log_download_summary(0.0)
+    assert all(
+        call.args != ("All assets are up to date.",) for call in debug.call_args_list
+    )
