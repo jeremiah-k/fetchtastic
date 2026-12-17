@@ -956,3 +956,13 @@ def test_explicit_clean_does_not_claim_unrecognized_latest_pointer(tmp_path):
     (root / "latest").symlink_to("2026.1")
     assert BootloaderDownloader.cleanup_managed_releases(str(tmp_path)) == 0
     assert os.readlink(root / "latest") == "2026.1"
+
+
+def test_automatic_cleanup_preserves_unowned_latest_pointer(tmp_path):
+    downloader = make_downloader(tmp_path)
+    root = tmp_path / "downloads" / "bootloaders"
+    user_dir = root / "user-build"
+    user_dir.mkdir(parents=True)
+    (root / "latest").symlink_to("user-build")
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 0
+    assert os.readlink(root / "latest") == "user-build"

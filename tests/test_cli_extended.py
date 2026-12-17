@@ -197,7 +197,7 @@ def test_run_clean_managed_file_filtering(mocker):
         "firmware-rak4631.zip",  # Managed by extension pattern
         "personal_file.txt",  # Unmanaged
         "firmware",  # Managed directory
-        "bootloaders",  # Managed directory
+        "bootloaders",  # Bootloader-managed dir; cleaned selectively, not rmtree'd
         "documents",  # Unmanaged directory
     ]
 
@@ -276,7 +276,7 @@ def test_run_clean_managed_file_filtering(mocker):
     assert "/path/to/config" in removed_files  # Config file is always removed
     assert "/path/to/old_config" in removed_files  # Old config is always removed
 
-    # Should remove managed firmware and bootloader directories
+    # Should remove managed firmware; bootloaders use selective cleanup
     assert "/test/base/firmware" in removed_dirs
     assert "/test/base/bootloaders" not in removed_dirs
     clean_bootloaders.assert_called_once_with("/test/base")
