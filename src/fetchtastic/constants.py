@@ -225,7 +225,6 @@ MANAGED_DIRECTORIES = (
     FIRMWARE_DIR_NAME,
     APKS_DIR_NAME,
     APP_DIR_NAME,
-    BOOTLOADERS_DIR_NAME,
 )
 
 # Default configuration values

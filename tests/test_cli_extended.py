@@ -267,6 +267,9 @@ def test_run_clean_managed_file_filtering(mocker):
     mocker.patch("fetchtastic.log_utils.logger")
     mocker.patch("builtins.input", return_value="y")
 
+    clean_bootloaders = mocker.patch(
+        "fetchtastic.cli.BootloaderDownloader.cleanup_managed_releases", return_value=1
+    )
     cli.run_clean()
 
     # Should only remove managed files, not personal files
@@ -275,7 +278,8 @@ def test_run_clean_managed_file_filtering(mocker):
 
     # Should remove managed firmware and bootloader directories
     assert "/test/base/firmware" in removed_dirs
-    assert "/test/base/bootloaders" in removed_dirs
+    assert "/test/base/bootloaders" not in removed_dirs
+    clean_bootloaders.assert_called_once_with("/test/base")
 
     # Should NOT remove personal files and unmanaged directories
     assert not any("personal_file.txt" in f for f in removed_files)

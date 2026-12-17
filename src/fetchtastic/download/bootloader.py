@@ -1304,8 +1304,19 @@ class BootloaderDownloader(BaseDownloader):
         are unlinked (never recursively delete a directory), and an invalid or
         dangling ``latest`` pointer is removed. Returns the count removed.
         """
-        root = self.bootloaders_root
-        for ancestor in (self.download_dir, root):
+        return self.cleanup_managed_releases(self.download_dir, current_tag)
+
+    @classmethod
+    def cleanup_managed_releases(
+        cls, download_dir: str, current_tag: Optional[str] = None
+    ) -> int:
+        """Remove exclusively verified managed releases, retaining current_tag if given.
+
+        Explicit clean uses the same ownership proof as automatic retention.
+        It must not claim an unrelated directory merely named bootloaders.
+        """
+        root = os.path.join(download_dir, BOOTLOADERS_DIR_NAME)
+        for ancestor in (download_dir, root):
             if os.path.islink(ancestor):
                 logger.warning(
                     "Refusing bootloader cleanup through symlink ancestor: %s", ancestor
@@ -1315,13 +1326,14 @@ class BootloaderDownloader(BaseDownloader):
             return 0
         try:
             if not _is_within_base(
-                os.path.realpath(self.download_dir), os.path.realpath(root)
+                os.path.realpath(download_dir), os.path.realpath(root)
             ):
                 return 0
         except (OSError, ValueError):
             return 0
 
         removed = 0
+        removed_tags: set[str] = set()
         try:
             entries = list(os.scandir(root))
         except OSError as exc:
@@ -1334,7 +1346,7 @@ class BootloaderDownloader(BaseDownloader):
                 continue
             if not _TAG_RX.fullmatch(entry.name):
                 continue
-            assets = self._managed_assets(entry.path, entry.name)
+            assets = cls._managed_assets(entry.path, entry.name)
             if assets is None:
                 continue
             try:
@@ -1352,6 +1364,7 @@ class BootloaderDownloader(BaseDownloader):
                 )
                 continue
             removed += 1
+            removed_tags.add(entry.name)
         # A latest pointer that survived cleanup must not dangle: remove it
         # when its recorded tag directory is gone (a following finalize or
         # maintenance pass recreates it for the current tag).
@@ -1361,7 +1374,14 @@ class BootloaderDownloader(BaseDownloader):
                 pointed = os.readlink(latest_path)
             except OSError:
                 pointed = ""
-            if pointed != current_tag or not os.path.isdir(os.path.join(root, pointed)):
+            if current_tag is None:
+                if pointed in removed_tags and not os.path.lexists(
+                    os.path.join(root, pointed)
+                ):
+                    remove_latest_pointer(root)
+            elif pointed != current_tag or not os.path.isdir(
+                os.path.join(root, pointed)
+            ):
                 remove_latest_pointer(root)
         elif os.path.lexists(latest_path):
             # A regular file or other non-symlink entry named "latest" is not

@@ -928,3 +928,31 @@ def test_case_insensitive_asset_aliases_are_rejected(zip_digest):
         build_bootloader_plan(
             validate_bootloader_manifest(raw), ["rak4631", "case-alias"]
         )
+
+
+def test_explicit_clean_removes_only_verified_bootloader_releases(tmp_path):
+    root = tmp_path / "bootloaders"
+    owned = root / "2.5.0"
+    owned.mkdir(parents=True)
+    name = "update-x_bootloader-2.5.0_nosd.uf2"
+    (owned / name).write_bytes(b"old")
+    (owned / ".fetchtastic-bootloader.json").write_text(
+        json.dumps({"tag": "2.5.0", "assets": {name: digest(b"old")}})
+    )
+    (root / "latest").symlink_to("2.5.0")
+    (root / "notes.txt").write_text("keep")
+    (root / "2.6.0").mkdir()
+    (root / "2.6.0" / "backup.uf2").write_bytes(b"keep")
+    assert BootloaderDownloader.cleanup_managed_releases(str(tmp_path)) == 1
+    assert not owned.exists()
+    assert not (root / "latest").is_symlink()
+    assert (root / "notes.txt").read_text() == "keep"
+    assert (root / "2.6.0" / "backup.uf2").read_bytes() == b"keep"
+
+
+def test_explicit_clean_does_not_claim_unrecognized_latest_pointer(tmp_path):
+    root = tmp_path / "bootloaders"
+    root.mkdir()
+    (root / "latest").symlink_to("2026.1")
+    assert BootloaderDownloader.cleanup_managed_releases(str(tmp_path)) == 0
+    assert os.readlink(root / "latest") == "2026.1"
