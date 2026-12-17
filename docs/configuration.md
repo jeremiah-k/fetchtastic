@@ -51,12 +51,16 @@ When `CHECK_APP_SNAPSHOTS` is enabled, Fetchtastic downloads rolling client app 
 
 **Asset selection:** Snapshot assets are matched semantically against `SELECTED_APP_ASSETS` patterns. A stable-release selection like `app-fdroid-universal-release.apk` automatically selects the corresponding snapshot build (`androidApp-fdroid-universal-debug-<vc>.apk`). Wildcard patterns like `*fdroid*.apk` select all ABIs for that flavor. Legacy generic names like `meshtastic.apk` map to Google universal. See the table below for examples.
 
+**Flavor naming:** Upstream Meshtastic-Android renamed its store-less flavor from `fdroid` to `foss`. Releases through v2.8.5 ship `fdroid`-named assets; v2.8.6 and later, and the rolling snapshots, ship `foss`-named assets (`androidApp-foss-universal-debug-<vc>.apk`). `fdroid` selections act as a legacy alias: they keep matching `fdroid`-named assets and also select the corresponding `foss`-named assets, and `foss` selections work the same way in reverse. Google selections are unaffected. The same alias applies to `EXCLUDE_PATTERNS`, so excluding one flavor spelling also excludes the other.
+
 | Configured pattern                   | Snapshot assets selected                             |
 | ------------------------------------ | ---------------------------------------------------- |
 | `app-fdroid-universal-release.apk`   | F-Droid universal only                               |
 | `app-fdroid-arm64-v8a-release.apk`   | F-Droid arm64-v8a only                               |
+| `app-foss-universal-release.apk`     | Same selection as the fdroid universal pattern       |
 | `app-google-release.apk`             | Google universal only                                |
 | `*fdroid*.apk`                       | All F-Droid ABIs (universal, arm64-v8a, armeabi-v7a) |
+| `*foss*.apk`                         | Same selection as the fdroid wildcard                |
 | `*google*.apk`                       | All Google ABIs                                      |
 | `*.apk`                              | All six snapshot APKs                                |
 | `*`                                  | All snapshot APKs and desktop installers             |

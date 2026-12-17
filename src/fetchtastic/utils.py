@@ -97,6 +97,10 @@ _ANDROID_FDROID_LEGACY_PATTERNS = (
 )
 _ANDROID_FDROID_ARCH_MARKERS = ("arm64", "armeabi", "x8664", "x86", "universal")
 
+# Meshtastic-Android renamed the fdroid flavor to foss: rolling snapshots and
+# v2.8.6+ assets use foss names, releases through v2.8.5 keep fdroid names.
+_FDROID_FOSS_FLAVOR_TOKENS = ("fdroid", "foss")
+
 # Cache for the User-Agent string to avoid repeated metadata lookups
 _USER_AGENT_CACHE = None
 
@@ -1395,6 +1399,48 @@ def legacy_strip_version_numbers(filename: str) -> str:
     return legacy
 
 
+def _fdroid_flavor_swap(pattern: str) -> Optional[str]:
+    """
+    Return the pattern with the fdroid/foss flavor token swapped, else None.
+
+    Patterns carrying neither token — or both — return None so callers treat the
+    result as "no flavor alias available" instead of a mangled pattern.
+    """
+    lowered = pattern.lower()
+    present = [token for token in _FDROID_FOSS_FLAVOR_TOKENS if token in lowered]
+    if len(present) != 1:
+        return None
+    source = present[0]
+    target = _FDROID_FOSS_FLAVOR_TOKENS[1 - _FDROID_FOSS_FLAVOR_TOKENS.index(source)]
+    start = lowered.index(source)
+    return pattern[:start] + target + pattern[start + len(source) :]
+
+
+def expand_fdroid_flavor_patterns(patterns: Optional[List[str]]) -> List[str]:
+    """Expand patterns with fdroid/foss alias counterparts, preserving first-seen order."""
+    if not patterns:
+        return []
+    expanded: List[str] = []
+    seen: set[str] = set()
+    for raw_pattern in patterns:
+        if not isinstance(raw_pattern, str):
+            continue
+        item = raw_pattern.strip()
+        if not item:
+            continue
+        candidates = [item]
+        flavor_swap = _fdroid_flavor_swap(item)
+        if flavor_swap is not None:
+            candidates.append(flavor_swap)
+        for candidate in candidates:
+            key = candidate.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            expanded.append(candidate)
+    return expanded
+
+
 def _classify_fdroid_apk_pattern(pattern: str) -> Optional[str]:
     """
     Classify an APK pattern as legacy/split F-Droid naming, or None.
@@ -1422,6 +1468,10 @@ def expand_apk_selected_patterns(selected_patterns: Optional[List[str]]) -> List
     Expand selected APK patterns for cross-generation F-Droid naming compatibility.
 
     Compatibility rules:
+    - Every pattern carrying exactly one of the fdroid/foss flavor tokens gains the
+      counterpart-spelled pattern: upstream renamed the fdroid flavor to foss, and
+      fdroid selections must keep matching fdroid-named assets while also reaching
+      foss-named assets (and vice versa).
     - If a legacy F-Droid pattern is selected (for example `app-fdroid-release.apk`
       or `fdroidRelease.apk`), add the newer architecture-split F-Droid APK patterns.
     - If any split F-Droid pattern is selected, add legacy F-Droid patterns so older
@@ -1436,11 +1486,11 @@ def expand_apk_selected_patterns(selected_patterns: Optional[List[str]]) -> List
     Returns:
         List[str]: Expanded pattern list.
     """
-    if not selected_patterns:
+    expanded = expand_fdroid_flavor_patterns(selected_patterns)
+    if not expanded:
         return []
 
-    expanded: List[str] = []
-    seen: set[str] = set()
+    seen = {pattern.lower() for pattern in expanded}
 
     def _append_unique(value: str) -> None:
         item = value.strip()
@@ -1452,13 +1502,6 @@ def expand_apk_selected_patterns(selected_patterns: Optional[List[str]]) -> List
         seen.add(key)
         expanded.append(item)
 
-    for raw_pattern in selected_patterns:
-        if isinstance(raw_pattern, str):
-            _append_unique(raw_pattern)
-
-    if not expanded:
-        return []
-
     classifications = {
         classification
         for pattern in expanded
@@ -1468,10 +1511,16 @@ def expand_apk_selected_patterns(selected_patterns: Optional[List[str]]) -> List
     if "legacy" in classifications:
         for pattern in _ANDROID_FDROID_SPLIT_PATTERNS:
             _append_unique(pattern)
+            flavor_swap = _fdroid_flavor_swap(pattern)
+            if flavor_swap is not None:
+                _append_unique(flavor_swap)
 
     if "split" in classifications:
         for pattern in _ANDROID_FDROID_LEGACY_PATTERNS:
             _append_unique(pattern)
+            flavor_swap = _fdroid_flavor_swap(pattern)
+            if flavor_swap is not None:
+                _append_unique(flavor_swap)
 
     return expanded
 
