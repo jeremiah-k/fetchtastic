@@ -8,9 +8,10 @@ from the Meshtastic API to enable dynamic pattern matching for firmware download
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
-from typing import Optional, Set
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import platformdirs
@@ -57,6 +58,197 @@ FALLBACK_DEVICE_PATTERNS = {
     "thinknode",
 }
 
+# Offline fallback board→architecture mapping mirroring
+# FALLBACK_DEVICE_PATTERNS. Values list every architecture the family is
+# known to ship on; the Meshtastic device-hardware API (or a cached copy)
+# overrides these entries when available. Architecture names use the
+# release-archive form ("esp32s3", not the API's "esp32-s3").
+FALLBACK_DEVICE_ARCHITECTURES: Dict[str, Tuple[str, ...]] = {
+    "rak4631": ("nrf52840",),
+    "tbeam": ("esp32",),
+    "t1000-e": ("nrf52840",),
+    "tlora-v2-1-1_6": ("esp32",),
+    "heltec": ("esp32", "esp32c3", "esp32c6", "esp32s3", "nrf52840"),
+    "nano-g1": ("esp32",),
+    "station-g1": ("esp32",),
+    "station-g2": ("esp32s3",),
+    "t-deck": ("esp32s3",),
+    "canaryone": ("nrf52840",),
+    "tracker-t1000-e": ("nrf52840",),
+    "seeed": ("nrf52840", "esp32s3"),
+    "pico": ("rp2040",),
+    "wio": ("nrf52840",),
+    "m5stack": ("esp32", "esp32s3", "esp32c6"),
+    "hydra": ("esp32",),
+    "chatter2": ("esp32s3",),
+    "unphone": ("esp32s3",),
+    "tracksenger": ("esp32s3",),
+    "radiomaster": ("esp32",),
+    "thinknode": ("nrf52840", "esp32s3"),
+}
+
+# Stable firmware releases publish one ZIP per architecture named
+# "firmware-<architecture>-<version>.zip"; this prefix identifies the
+# architecture-archive token added when a board pattern is expanded.
+ARCHIVE_ZIP_PATTERN_PREFIX = "firmware-"
+
+_BOARD_TOKEN_RX = re.compile(r"[*?]")
+
+
+def normalize_architecture(architecture: str) -> str:
+    """
+    Normalize an architecture identifier to its release-archive form.
+
+    The device-hardware API reports architectures such as "esp32-s3" while
+    release archives use "esp32s3"; lowercasing and stripping separators
+    bridges the two spellings.
+
+    Parameters:
+        architecture (str): Raw architecture string from the API, cache, or manifest.
+
+    Returns:
+        str: Lowercased architecture without "-" / "_" separators.
+    """
+    return architecture.strip().lower().replace("-", "").replace("_", "")
+
+
+def _architecture_names(value: Any) -> Tuple[str, ...]:
+    """Return normalized architecture names for a raw mapping value."""
+    if isinstance(value, str):
+        values: Tuple[Any, ...] = (value,)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        values = tuple(value)
+    else:
+        return ()
+    names: List[str] = []
+    for item in values:
+        if isinstance(item, str):
+            normalized = normalize_architecture(item)
+            if normalized and normalized not in names:
+                names.append(normalized)
+    return tuple(names)
+
+
+def board_token_from_pattern(pattern: str) -> Optional[str]:
+    """
+    Extract the board token a selection pattern names, if any.
+
+    Strips the archive prefix/suffix shapes seen in stored configurations
+    ("firmware-rak4631.zip" → "rak4631", "rak4631-" → "rak4631"). Wildcard
+    patterns return None: they are ambiguous and are never expanded.
+
+    Parameters:
+        pattern (str): Raw selection pattern.
+
+    Returns:
+        Optional[str]: Lowercase board token, or None when the pattern is a
+        wildcard or carries no board token.
+    """
+    token = pattern.strip().lower()
+    if not token or _BOARD_TOKEN_RX.search(token):
+        return None
+    if token.endswith(".zip"):
+        token = token[: -len(".zip")]
+    if token.startswith(ARCHIVE_ZIP_PATTERN_PREFIX):
+        token = token[len(ARCHIVE_ZIP_PATTERN_PREFIX) :]
+    token = token.rstrip("-_ ")
+    return token or None
+
+
+def resolve_board_architectures(
+    token: str, device_architectures: Mapping[str, Any]
+) -> Tuple[str, ...]:
+    """
+    Resolve a board token to architecture names via a board→architecture map.
+
+    The token matches a mapping key exactly or as a "-" / "_"-bounded
+    prefix/suffix of one (so "t1000-e" resolves through "tracker-t1000-e"),
+    mirroring the bootloader target-resolution rule. Exact and bounded hits
+    are combined so family tokens collect every architecture they span.
+
+    Parameters:
+        token (str): Lowercase board token (see board_token_from_pattern).
+        device_architectures (Mapping[str, Any]): Mapping of board target to a
+            raw architecture value (string or iterable of strings).
+
+    Returns:
+        Tuple[str, ...]: Deduplicated normalized architecture names, in
+        first-seen order. Empty when nothing matches.
+    """
+    clean = token.strip().lower().rstrip("-_ ")
+    if not clean:
+        return ()
+    normalized_map = {
+        str(target).strip().lower(): value
+        for target, value in device_architectures.items()
+    }
+    found: List[str] = []
+
+    def _add(value: Any) -> None:
+        for name in _architecture_names(value):
+            if name not in found:
+                found.append(name)
+
+    _add(normalized_map.get(clean))
+    if len(clean) >= MIN_DEVICE_PATTERN_PREFIX_LEN:
+        for target, value in normalized_map.items():
+            if target == clean:
+                continue
+            if (
+                target.startswith(f"{clean}-")
+                or target.startswith(f"{clean}_")
+                or target.endswith(f"-{clean}")
+                or target.endswith(f"_{clean}")
+            ):
+                _add(value)
+    return tuple(found)
+
+
+def map_device_patterns_to_archives(
+    selected_patterns: Iterable[str],
+    device_architectures: Mapping[str, Any],
+) -> List[str]:
+    """
+    Expand legacy board tokens in firmware selection patterns with their
+    architecture-archive tokens.
+
+    Stable firmware releases publish one archive per architecture
+    ("firmware-nrf52840-<version>.zip"), so board-level selections such as
+    "rak4631" would otherwise match zero release assets. Each pattern is
+    kept verbatim and, when it names a board, the "firmware-<architecture>"
+    token for every architecture that board ships on is appended.
+
+    Parameters:
+        selected_patterns (Iterable[str]): Raw selection patterns. Non-string
+            entries are skipped.
+        device_architectures (Mapping[str, Any]): Board→architecture mapping
+            (see DeviceHardwareManager.get_device_architectures).
+
+    Returns:
+        List[str]: Deduplicated patterns in first-seen order, with
+        architecture-archive tokens appended for resolvable board tokens.
+    """
+    if not selected_patterns:
+        return []
+    expanded: List[str] = []
+    seen: set = set()
+
+    def _add(value: Any) -> None:
+        if value not in seen:
+            seen.add(value)
+            expanded.append(value)
+
+    for pattern in selected_patterns:
+        if not isinstance(pattern, str):
+            continue
+        _add(pattern)
+        token = board_token_from_pattern(pattern)
+        if token is None:
+            continue
+        for architecture in resolve_board_architectures(token, device_architectures):
+            _add(f"{ARCHIVE_ZIP_PATTERN_PREFIX}{architecture}")
+    return expanded
+
 
 class DeviceHardwareManager:
     """
@@ -100,6 +292,7 @@ class DeviceHardwareManager:
 
         # Cached data
         self._device_patterns: Optional[Set[str]] = None
+        self._device_architectures: Optional[Dict[str, Tuple[str, ...]]] = None
         self._last_fetch_time: Optional[float] = None
 
     def get_device_patterns(self) -> Set[str]:
@@ -116,6 +309,26 @@ class DeviceHardwareManager:
 
         # hand back a copy to keep cache safe from outside mutation
         return set(self._device_patterns)
+
+    def get_device_architectures(self) -> Dict[str, Tuple[str, ...]]:
+        """
+        Map board targets to the architecture archives that carry them.
+
+        Combines the offline fallback mapping with the loaded API/cache data
+        (loaded entries win), so common legacy board tokens still resolve
+        when the API and cache are unavailable. Values list every
+        architecture the target ships on.
+
+        Returns:
+            Dict[str, Tuple[str, ...]]: Board target → normalized architecture names.
+        """
+        if self._device_patterns is None or self._device_architectures is None:
+            self._load_device_patterns()
+        merged = {
+            target: archs for target, archs in FALLBACK_DEVICE_ARCHITECTURES.items()
+        }
+        merged.update(self._device_architectures or {})
+        return merged
 
     def is_device_pattern(self, user_pattern: str) -> bool:
         """
@@ -163,7 +376,10 @@ class DeviceHardwareManager:
 
         Side effects:
         - May call _fetch_from_api() and _save_to_cache() when refreshing from the API.
-        - May update self._last_fetch_time (e.g., when falling back to built-in defaults).
+        - May update self._last_fetch_time (e.g. when falling back to built-in defaults).
+        - Populates self._device_architectures from whichever source wins
+          (cache, API, or the built-in fallback) so board→architecture
+          resolution uses the same freshness decision as the patterns.
 
         Returns:
             Set[str]: A set of device pattern strings.
@@ -195,19 +411,23 @@ class DeviceHardwareManager:
         logger.warning("Using fallback device patterns (API and cache unavailable)")
         # Set timestamp to prevent repeated warnings in same process
         self._last_fetch_time = time.time()
+        self._device_architectures = {
+            target: tuple(archs)
+            for target, archs in FALLBACK_DEVICE_ARCHITECTURES.items()
+        }
         return FALLBACK_DEVICE_PATTERNS.copy()
 
     def _fetch_from_api(self) -> Optional[Set[str]]:
         """
         Fetch device platform identifiers from the configured Meshtastic API.
 
-        Validates that the configured API URL uses the HTTP/HTTPS scheme and contains a network location, performs a GET request expecting JSON, and collects non-empty `platformioTarget` string values from objects in the top-level JSON array.
+        Validates that the configured API URL uses the HTTP/HTTPS scheme and contains a network location, performs a GET request expecting JSON, and collects non-empty `platformioTarget` string values from objects in the top-level JSON array plus each target's `architecture` when present.
 
         Returns:
             A set of discovered `platformioTarget` strings if at least one valid target is found, `None` if the URL is invalid, the HTTP request fails, the response is not valid JSON, or no valid targets are present.
 
         Side effects:
-            Updates self._last_fetch_time to the current timestamp on successful fetch.
+            Updates self._last_fetch_time to the current timestamp on successful fetch and records the fetched board→architecture map on self._device_architectures.
         """
         try:
             logger.debug(f"Fetching device hardware data from {self.api_url}")
@@ -230,13 +450,19 @@ class DeviceHardwareManager:
             response.raise_for_status()
             data = response.json()
 
-            # Extract platformioTarget values
+            # Extract platformioTarget values plus their architectures
             device_patterns = set()
+            device_architectures: Dict[str, Tuple[str, ...]] = {}
             for device in data:
                 if isinstance(device, dict) and "platformioTarget" in device:
                     target = device["platformioTarget"]
                     if target and isinstance(target, str):
                         device_patterns.add(target)
+                        architecture = device.get("architecture")
+                        if isinstance(architecture, str) and architecture.strip():
+                            names = _architecture_names(architecture)
+                            if names:
+                                device_architectures[target] = names
 
             if not device_patterns:
                 logger.error("No valid device patterns found in API response")
@@ -260,6 +486,7 @@ class DeviceHardwareManager:
         # to allow proper signal handling
         else:
             self._last_fetch_time = time.time()
+            self._device_architectures = device_architectures
             return device_patterns
 
     def _load_from_cache(self) -> Optional[Set[str]]:
@@ -299,6 +526,18 @@ class DeviceHardwareManager:
             if not valid_patterns:
                 return None
 
+            # Optional companion board→architecture map written alongside
+            # the patterns; older cache files simply lack it.
+            architectures_raw = cache_data.get("device_architectures")
+            if isinstance(architectures_raw, dict):
+                self._device_architectures = {
+                    str(target): _architecture_names(arch)
+                    for target, arch in architectures_raw.items()
+                    if _architecture_names(arch)
+                }
+            else:
+                self._device_architectures = {}
+
             # Validate timestamp is numeric
             try:
                 self._last_fetch_time = float(timestamp)
@@ -325,6 +564,10 @@ class DeviceHardwareManager:
         try:
             cache_data = {
                 "device_patterns": sorted(device_patterns),
+                "device_architectures": {
+                    target: list(archs)
+                    for target, archs in (self._device_architectures or {}).items()
+                },
                 "timestamp": self._last_fetch_time or time.time(),
                 "api_url": self.api_url,
             }
@@ -365,6 +608,7 @@ class DeviceHardwareManager:
             if self.cache_file.exists():
                 self.cache_file.unlink()
             self._device_patterns = None
+            self._device_architectures = None
             self._last_fetch_time = None
             logger.info("Device hardware cache cleared")
         except OSError as e:

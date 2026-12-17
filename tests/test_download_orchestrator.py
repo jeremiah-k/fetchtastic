@@ -2185,10 +2185,61 @@ class TestDownloadOrchestrator:
         release.assets = []
         orchestrator.firmware_downloader.download_manifests.return_value = []
         orchestrator.firmware_downloader.should_download_release.return_value = False
+        orchestrator.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
+        )
 
         result = orchestrator._download_firmware_release(release)
 
         assert result is False
+
+    def test_download_firmware_release_reports_unmatched_selection(
+        self, orchestrator, mocker
+    ):
+        """A zero-match selection is reported as an explicit failure warning."""
+        release = Mock(spec=Release)
+        release.tag_name = "v2.7.26.54e0d8d"
+        release.assets = []
+        orchestrator.firmware_downloader.download_manifests.return_value = []
+        orchestrator.firmware_downloader.should_download_release.return_value = False
+        orchestrator.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=(
+                "selected firmware pattern 'rak4631' names board 'rak4631' "
+                "(architecture nrf52840) but matches no release assets. "
+                "This release publishes architecture archives: firmware-esp32s3"
+            )
+        )
+        mock_logger = mocker.patch("fetchtastic.download.orchestrator.logger")
+
+        result = orchestrator._download_firmware_release(release)
+
+        assert result is False
+        warning_text = " ".join(
+            str(call.args) for call in mock_logger.warning.call_args_list
+        )
+        assert "Firmware selection failure" in warning_text
+        assert "v2.7.26.54e0d8d" in warning_text
+        assert "rak4631" in warning_text
+        assert "nrf52840" in warning_text
+
+    def test_download_firmware_release_no_failure_warning_when_matched(
+        self, orchestrator, mocker
+    ):
+        """A matched (or unconfigured) selection raises no failure warning."""
+        release = Mock(spec=Release)
+        release.tag_name = "v2.0.0"
+        release.assets = []
+        orchestrator.firmware_downloader.download_manifests.return_value = []
+        orchestrator.firmware_downloader.should_download_release.return_value = False
+        orchestrator.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
+        )
+        mock_logger = mocker.patch("fetchtastic.download.orchestrator.logger")
+
+        result = orchestrator._download_firmware_release(release)
+
+        assert result is False
+        mock_logger.warning.assert_not_called()
 
     def test_download_firmware_release_manifest_only_success_returns_false(
         self, orchestrator

@@ -57,7 +57,13 @@ from fetchtastic.constants import (
     REPO_DOWNLOADS_DIR,
     STORAGE_CHANNEL_SUFFIXES,
 )
-from fetchtastic.device_hardware import DeviceHardwareManager
+from fetchtastic.device_hardware import (
+    ARCHIVE_ZIP_PATTERN_PREFIX,
+    DeviceHardwareManager,
+    board_token_from_pattern,
+    map_device_patterns_to_archives,
+    resolve_board_architectures,
+)
 from fetchtastic.log_utils import logger
 from fetchtastic.utils import (
     coerce_bool,
@@ -168,6 +174,11 @@ def _resolve_extract_patterns(raw: Any) -> Optional[List[str]]:
         if stripped and stripped not in items:
             items.append(stripped)
     return items
+
+
+# Stable architecture archives are named "firmware-<arch>-<version>.zip";
+# capture the architecture segment of an asset name.
+_ARCHIVE_ZIP_NAME_RX = re.compile(r"^firmware-(.+?)-\d")
 
 
 class FirmwareReleaseDownloader(BaseDownloader):
@@ -1068,6 +1079,201 @@ class FirmwareReleaseDownloader(BaseDownloader):
             logger.debug("Failed to parse manifest data: %s", exc)
             return None
 
+    def _normalize_selection_patterns(self, raw: Any) -> List[str]:
+        """
+        Normalize the configured selection-pattern value into a list.
+
+        Missing values and unsupported scalars contribute no patterns; a
+        single string becomes a one-element list. The configured value is
+        never mutated.
+
+        Parameters:
+            raw (Any): Raw config value for a selection-pattern key.
+
+        Returns:
+            List[str]: Pattern list (possibly empty).
+        """
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            return [raw]
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            return list(raw)
+        return []
+
+    def _get_board_architectures(self) -> Dict[str, Tuple[str, ...]]:
+        """
+        Fetch the board→architecture map, degrading to an empty map.
+
+        The mapping is advisory: any failure to load it (offline API, blocked
+        transport, unexpected manager error) must never block downloads, so
+        failures are logged at debug level and expansion is skipped.
+        """
+        try:
+            return self.device_manager.get_device_architectures()
+        except Exception as exc:  # advisory lookup — fail open
+            logger.debug("Board→architecture mapping unavailable: %s", exc)
+            return {}
+
+    def _expand_firmware_selection_patterns(self, patterns: List[str]) -> List[str]:
+        """
+        Expand legacy board tokens into architecture-archive tokens.
+
+        Stable firmware releases publish one archive per architecture
+        ("firmware-nrf52840-<version>.zip"), so a board-level selection such
+        as "rak4631" would otherwise match zero release assets. The
+        board→architecture map from the device-hardware manager (cached,
+        with an offline fallback table) decides the expansion; every original
+        pattern is kept so existing matches still apply.
+
+        Parameters:
+            patterns (List[str]): Raw selection patterns.
+
+        Returns:
+            List[str]: Patterns with architecture-archive tokens appended for
+            resolvable board tokens, or the input unchanged when the mapping
+            is unavailable.
+        """
+        if not patterns:
+            return list(patterns)
+        device_architectures = self._get_board_architectures()
+        if not device_architectures:
+            return list(patterns)
+        return map_device_patterns_to_archives(patterns, device_architectures)
+
+    def should_download_release(self, release_tag: str, asset_name: str) -> bool:
+        """
+        Decide whether a stable firmware release asset should be downloaded.
+
+        Applies the configured selection patterns with legacy board tokens
+        expanded to their architecture-archive tokens, then the configured
+        exclude patterns. Base semantics are unchanged; the expansion only
+        widens the selection match so board-level legacy selections can match
+        the architecture archives that carry their boards.
+
+        Parameters:
+            release_tag (str): Tag of the release the asset belongs to.
+            asset_name (str): Name of the asset (filename) to evaluate.
+
+        Returns:
+            bool: True if the asset should be downloaded, False otherwise.
+        """
+        selected_patterns = self._expand_firmware_selection_patterns(
+            self._get_selected_patterns()
+        )
+        exclude_patterns = self._get_exclude_patterns()
+
+        if selected_patterns and not self._matches_selected_patterns(
+            asset_name, selected_patterns
+        ):
+            logger.debug(f"Skipping {asset_name} - doesn't match selected patterns")
+            return False
+
+        if exclude_patterns and self._matches_exclude_patterns(
+            asset_name, exclude_patterns
+        ):
+            logger.debug(f"Skipping {asset_name} - matches exclude patterns")
+            return False
+
+        return True
+
+    def get_published_architecture_archives(self, release: Release) -> List[str]:
+        """
+        List the architecture-archive tokens a firmware release publishes.
+
+        Scans non-manifest asset names shaped like
+        "firmware-<architecture>-<version>.zip" and returns deduplicated
+        "firmware-<architecture>" tokens in first-seen order.
+
+        Parameters:
+            release (Release): Release whose assets to scan.
+
+        Returns:
+            List[str]: Architecture-archive tokens, empty when the release
+            publishes none.
+        """
+        published: List[str] = []
+        for asset in release.assets:
+            name = getattr(asset, "name", None)
+            if not name or self._is_manifest_asset_name(name):
+                continue
+            match = _ARCHIVE_ZIP_NAME_RX.match(name.lower())
+            if not match or not name.lower().endswith(".zip"):
+                continue
+            token = f"{ARCHIVE_ZIP_PATTERN_PREFIX}{match.group(1)}"
+            if token not in published:
+                published.append(token)
+        return published
+
+    def describe_unmatched_firmware_selection(self, release: Release) -> Optional[str]:
+        """
+        Describe selected firmware patterns that match zero release assets.
+
+        A pattern matches when any non-manifest release asset satisfies the
+        pattern after board→architecture expansion. With no patterns
+        configured — or every pattern matching at least one asset — there is
+        nothing to report and None is returned. Configured patterns resolve
+        through the same chain downloads use — SELECTED_PATTERNS first, then
+        the legacy SELECTED_FIRMWARE_ASSETS, SELECTED_PRERELEASE_ASSETS, and
+        SELECTED_APK_ASSETS keys — so a selection supplied under a fallback
+        key is guarded exactly as it is downloaded.
+
+        Parameters:
+            release (Release): Release whose assets were considered.
+
+        Returns:
+            Optional[str]: Single-line report naming each unmatched pattern,
+            its resolved architecture (when the board is known), and the
+            architecture archives the release actually publishes; None when
+            nothing is unmatched.
+        """
+        raw_patterns = self._normalize_selection_patterns(
+            self._get_selected_patterns()
+        )
+        if not raw_patterns:
+            return None
+        asset_names = [
+            asset.name
+            for asset in release.assets
+            if asset.name and not self._is_manifest_asset_name(asset.name)
+        ]
+        if not asset_names:
+            return None
+        device_architectures = self._get_board_architectures()
+        unmatched: List[str] = []
+        for pattern in raw_patterns:
+            expanded = self._expand_firmware_selection_patterns([pattern])
+            if any(matches_selected_patterns(name, expanded) for name in asset_names):
+                continue
+            token = board_token_from_pattern(pattern)
+            if not token:
+                unmatched.append(
+                    f"selected firmware pattern '{pattern}' matches no release assets"
+                )
+                continue
+            archs = resolve_board_architectures(token, device_architectures)
+            if archs:
+                unmatched.append(
+                    f"selected firmware pattern '{pattern}' names board '{token}' "
+                    f"(architecture {', '.join(archs)}) but matches no release assets"
+                )
+            else:
+                unmatched.append(
+                    f"selected firmware pattern '{pattern}' names board '{token}' "
+                    "with no known board→architecture mapping and matches no "
+                    "release assets"
+                )
+        if not unmatched:
+            return None
+        published = self.get_published_architecture_archives(release)
+        summary = "; ".join(unmatched)
+        if published:
+            return (
+                f"{summary}. This release publishes architecture archives: "
+                + ", ".join(published)
+            )
+        return f"{summary}. This release publishes no architecture archives."
+
     def is_release_complete(self, release: Release) -> bool:
         """
         Determine whether all selected assets for a release are present and valid on disk.
@@ -1092,7 +1298,11 @@ class FirmwareReleaseDownloader(BaseDownloader):
         if not os.path.isdir(version_dir):
             return False
 
-        selected_patterns = self.config.get("SELECTED_FIRMWARE_ASSETS", [])
+        selected_patterns = self._expand_firmware_selection_patterns(
+            self._normalize_selection_patterns(
+                self.config.get("SELECTED_FIRMWARE_ASSETS")
+            )
+        )
         exclude_patterns = self._get_exclude_patterns()
 
         expected_assets = []
@@ -1216,9 +1426,11 @@ class FirmwareReleaseDownloader(BaseDownloader):
             return []
 
         exclude_patterns = self._get_exclude_patterns()
-        selected_patterns = self.config.get("SELECTED_FIRMWARE_ASSETS", [])
-        if isinstance(selected_patterns, str):
-            selected_patterns = [selected_patterns]
+        selected_patterns = self._expand_firmware_selection_patterns(
+            self._normalize_selection_patterns(
+                self.config.get("SELECTED_FIRMWARE_ASSETS")
+            )
+        )
 
         result: List[Asset] = []
         for asset in release.assets:

@@ -1813,6 +1813,20 @@ class DownloadOrchestrator:
                         "Release %s found, but no assets matched current selection/exclude filters",
                         release.tag_name,
                     )
+                # Zero-match selections are reported as explicit failures so
+                # a legacy board token that matches no release asset is never
+                # silently skipped.
+                unmatched_selection = (
+                    self.firmware_downloader.describe_unmatched_firmware_selection(
+                        release
+                    )
+                )
+                if unmatched_selection:
+                    logger.warning(
+                        "Firmware selection failure for release %s: %s",
+                        release.tag_name,
+                        unmatched_selection,
+                    )
                 return False
 
             # Download each asset in the release
