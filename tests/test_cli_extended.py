@@ -1,7 +1,7 @@
 import argparse
 import os
 import subprocess
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 from pick import Option
@@ -179,6 +179,36 @@ def test_run_clean_permission_errors(mocker, capsys):
 
     captured = capsys.readouterr()
     assert "Failed to delete" in captured.err
+
+
+@pytest.mark.user_interface
+@pytest.mark.unit
+def test_run_clean_warns_when_cron_removal_fails(mocker):
+    """Test run_clean logs warnings when cron entry removal fails."""
+    mocker.patch.dict(os.environ, {"FETCHTASTIC_ALLOW_TEST_CLEAN": "1"})
+    mocker.patch("fetchtastic.cli.platform.system", return_value="Linux")
+    mocker.patch("fetchtastic.setup_config.load_config", return_value=None)
+    mocker.patch("fetchtastic.setup_config.BASE_DIR", "/tmp/test_base_dir")
+    mocker.patch("fetchtastic.setup_config.remove_cron_job", return_value=False)
+    mocker.patch("fetchtastic.setup_config.remove_reboot_cron_job", return_value=False)
+    mocker.patch("os.path.exists", return_value=False)
+    mocker.patch(
+        "os.scandir",
+        return_value=Mock(
+            __enter__=Mock(return_value=[]), __exit__=Mock(return_value=None)
+        ),
+    )
+    mocker.patch("builtins.input", return_value="y")
+    logger = mocker.patch("fetchtastic.log_utils.logger")
+
+    cli.run_clean()
+
+    logger.warning.assert_any_call(
+        "Failed to remove Fetchtastic cron job; check your crontab."
+    )
+    logger.warning.assert_any_call(
+        "Failed to remove Fetchtastic reboot cron job; check your crontab."
+    )
 
 
 @pytest.mark.user_interface
@@ -600,7 +630,7 @@ def test_cron_job_cleanup_logic(mocker):
     mock_subprocess.return_value.returncode = 0
     mock_subprocess.return_value.stdout = mock_crontab_output
     mock_popen = mocker.MagicMock()
-    mock_popen_instance = mocker.MagicMock()
+    mock_popen_instance = mocker.MagicMock(returncode=0)
     mock_popen.return_value = mock_popen_instance
 
     mocker.patch("fetchtastic.setup_config.config_exists", return_value=(False, None))
@@ -620,13 +650,20 @@ def test_cron_job_cleanup_logic(mocker):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        env=ANY,
         timeout=30,
     )
 
     # Should have called crontab twice - once for daily jobs, once for reboot jobs
     assert mock_popen.call_count == 2
     mock_popen.assert_any_call(
-        ["/usr/bin/crontab", "-"], stdin=subprocess.PIPE, text=True
+        ["/usr/bin/crontab", "-"],
+        stdin=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
     )
 
     # Verify that both remove_cron_job and remove_reboot_cron_job were called

@@ -2,6 +2,9 @@
 Simplified automation configuration tests focused on coverage.
 """
 
+import subprocess
+from unittest.mock import ANY
+
 import pytest
 
 import fetchtastic.setup_config as setup_config
@@ -319,3 +322,167 @@ class TestAutomationConfiguration:
 
         result = setup_config._prompt_for_setup_sections()
         assert result == {"app", "firmware"}
+
+
+@pytest.mark.parametrize("install", ["setup_cron_job", "setup_reboot_cron_job"])
+@pytest.mark.parametrize(
+    "stderr, expected_write",
+    [
+        ("permission denied", False),
+        ("no crontab for user", True),
+        ("crontab: no crontab for user", True),
+    ],
+)
+def test_crontab_replacement_requires_readable_or_confirmed_empty_table(
+    mocker, install, stderr, expected_write
+):
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch(
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config._resolve_fetchtastic_executable",
+        return_value="/usr/bin/fetchtastic",
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(returncode=1, stdout="", stderr=stderr),
+    )
+    write = mocker.patch(
+        "fetchtastic.setup_config.subprocess.Popen",
+        return_value=mocker.MagicMock(returncode=0),
+    )
+    getattr(setup_config, install)()
+    assert write.called is expected_write
+
+
+def test_failed_boot_script_replacement_preserves_existing_script(mocker, tmp_path):
+    boot = tmp_path / "fetchtastic.sh"
+    boot.write_text("previous script", encoding="utf-8")
+    mocker.patch(
+        "fetchtastic.setup_config.os.path.expanduser", return_value=str(tmp_path)
+    )
+    mocker.patch(
+        "fetchtastic.setup_config._resolve_fetchtastic_executable",
+        return_value="/usr/bin/fetchtastic",
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.os.replace", side_effect=OSError("replacement failed")
+    )
+    setup_config.setup_boot_script()
+    assert boot.read_text(encoding="utf-8") == "previous script"
+    assert list(tmp_path.iterdir()) == [boot]
+
+
+@pytest.mark.parametrize("install", ["remove_cron_job", "remove_reboot_cron_job"])
+def test_crontab_removal_refuses_failed_read(mocker, install):
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
+    mocker.patch(
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(
+            returncode=2, stdout="", stderr="permission denied"
+        ),
+    )
+    write = mocker.patch("fetchtastic.setup_config.subprocess.Popen")
+    error = mocker.patch("fetchtastic.setup_config.logger.error")
+
+    assert getattr(setup_config, install)() is False
+    write.assert_not_called()
+    error.assert_called_once_with(
+        "Could not read current crontab; leaving it unchanged"
+    )
+
+
+@pytest.mark.parametrize(
+    "install, expected_error",
+    [
+        ("remove_cron_job", "Failed to remove cron job"),
+        ("remove_reboot_cron_job", "Failed to remove reboot cron job"),
+    ],
+)
+def test_crontab_removal_reports_write_failure(mocker, capsys, install, expected_error):
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
+    mocker.patch(
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(
+            returncode=0,
+            stdout="0 * * * * /usr/bin/fetchtastic download  # fetchtastic\n",
+        ),
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.Popen",
+        return_value=mocker.MagicMock(returncode=1),
+    )
+    error = mocker.patch("fetchtastic.setup_config.logger.error")
+
+    assert getattr(setup_config, install)() is False
+    assert error.call_args.args[0].startswith(expected_error)
+    assert "removed." not in capsys.readouterr().out
+
+
+def test_configure_cron_job_does_not_claim_removal_on_failure(mocker, capsys):
+    mocker.patch("builtins.input", return_value="none")
+    mocker.patch("fetchtastic.setup_config.remove_cron_job", return_value=False)
+
+    setup_config._configure_cron_job(
+        install_crond_needed=True, remove_existing_on_none=True
+    )
+
+    out = capsys.readouterr().out
+    assert "Existing cron job removed." not in out
+    assert "Cron job has not been set up." in out
+
+
+def test_crontab_write_timeout_kills_child(mocker):
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
+    mocker.patch(
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config._resolve_fetchtastic_executable",
+        return_value="/usr/bin/fetchtastic",
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(returncode=0, stdout=""),
+    )
+    process = mocker.MagicMock()
+    process.communicate.side_effect = subprocess.TimeoutExpired("crontab", 30)
+    mocker.patch("fetchtastic.setup_config.subprocess.Popen", return_value=process)
+    error = mocker.patch("fetchtastic.setup_config.logger.error")
+
+    setup_config.setup_cron_job("hourly")
+
+    process.kill.assert_called_once()
+    process.wait.assert_called_once_with(timeout=5)
+    error.assert_called_once_with("Timed out updating crontab")
+
+
+def test_setup_boot_script_handles_directory_creation_failure(mocker, tmp_path):
+    boot_dir = tmp_path / ".termux" / "boot"
+    mocker.patch(
+        "fetchtastic.setup_config.os.path.expanduser", return_value=str(boot_dir)
+    )
+    mocker.patch(
+        "fetchtastic.setup_config._resolve_fetchtastic_executable",
+        return_value="/usr/bin/fetchtastic",
+    )
+    mocker.patch("fetchtastic.setup_config.os.path.exists", return_value=False)
+    mocker.patch(
+        "fetchtastic.setup_config.os.makedirs",
+        side_effect=OSError("permission denied"),
+    )
+    error = mocker.patch("fetchtastic.setup_config.logger.error")
+
+    setup_config.setup_boot_script()
+
+    error.assert_called_once_with("Could not install Termux boot script: %s", ANY)

@@ -203,6 +203,8 @@ This displays your current NTFY topic name.
 
 ## Scheduling
 
+When reconfiguring automation, existing cron entries and Termux boot scripts are retained until their replacements are ready. Choosing no scheduled job, or no startup job on Linux/macOS, explicitly removes that entry; an existing Termux boot script is kept when you decline reconfiguration and replaced in place when you accept. A failed crontab listing is not treated as an empty crontab.
+
 Fetchtastic can run automatically on a schedule.
 
 ### Linux/macOS
@@ -253,6 +255,17 @@ fetchtastic setup
 ```
 
 For settings that are not covered by setup prompts, see the [Configuration Reference](configuration.md).
+
+### Updating Selected Setup Sections
+
+When a configuration already exists, `fetchtastic setup` offers a section menu; cancel with `q`. To jump directly to one or more sections, pass them as options or positional names:
+
+```bash
+fetchtastic setup --section firmware --section notifications
+fetchtastic setup firmware notifications
+```
+
+Available sections are `base`, `app`, `firmware`, `notifications`, `automation`, and `github`. Partial runs preserve settings in sections you did not select; when re-running the firmware or client app section, answer `n` to the asset-selection menu prompt to keep the existing asset patterns without fetching a new list.
 
 ## Advanced Usage
 

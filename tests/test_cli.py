@@ -1,6 +1,6 @@
 import os
 import subprocess
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 
@@ -809,6 +809,9 @@ def test_run_clean(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        env=ANY,
         timeout=30,
     )
 
