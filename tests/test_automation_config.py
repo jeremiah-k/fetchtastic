@@ -319,3 +319,49 @@ class TestAutomationConfiguration:
 
         result = setup_config._prompt_for_setup_sections()
         assert result == {"app", "firmware"}
+
+
+@pytest.mark.parametrize("install", ["setup_cron_job", "setup_reboot_cron_job"])
+@pytest.mark.parametrize(
+    "stderr, expected_write",
+    [("permission denied", False), ("no crontab for user", True)],
+)
+def test_crontab_replacement_requires_readable_or_confirmed_empty_table(
+    mocker, install, stderr, expected_write
+):
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch(
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config._resolve_fetchtastic_executable",
+        return_value="/usr/bin/fetchtastic",
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(returncode=1, stdout="", stderr=stderr),
+    )
+    write = mocker.patch(
+        "fetchtastic.setup_config.subprocess.Popen",
+        return_value=mocker.MagicMock(returncode=0),
+    )
+    getattr(setup_config, install)()
+    assert write.called is expected_write
+
+
+def test_failed_boot_script_replacement_preserves_existing_script(mocker, tmp_path):
+    boot = tmp_path / "fetchtastic.sh"
+    boot.write_text("previous script", encoding="utf-8")
+    mocker.patch(
+        "fetchtastic.setup_config.os.path.expanduser", return_value=str(tmp_path)
+    )
+    mocker.patch(
+        "fetchtastic.setup_config._resolve_fetchtastic_executable",
+        return_value="/usr/bin/fetchtastic",
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.os.replace", side_effect=OSError("replacement failed")
+    )
+    setup_config.setup_boot_script()
+    assert boot.read_text(encoding="utf-8") == "previous script"
+    assert list(tmp_path.iterdir()) == [boot]

@@ -203,6 +203,8 @@ This displays your current NTFY topic name.
 
 ## Scheduling
 
+When reconfiguring automation, existing cron entries and Termux boot scripts are retained until their replacements are ready. Choosing no scheduled or startup job explicitly removes that entry. A failed crontab listing is not treated as an empty crontab.
+
 Fetchtastic can run automatically on a schedule.
 
 ### Linux/macOS

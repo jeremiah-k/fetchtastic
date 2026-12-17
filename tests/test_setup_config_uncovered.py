@@ -966,7 +966,6 @@ def test_setup_automation_termux_reconfigure_boot(mocker, capsys):
         "builtins.input",
         side_effect=["n", "y"],  # don't reconfigure cron, reconfigure boot
     )
-    mock_remove_boot = mocker.patch("fetchtastic.setup_config.remove_boot_script")
     mock_setup_boot = mocker.patch("fetchtastic.setup_config.setup_boot_script")
 
     config = {}
@@ -974,7 +973,6 @@ def test_setup_automation_termux_reconfigure_boot(mocker, capsys):
     capsys.readouterr()
 
     assert result == config
-    mock_remove_boot.assert_called_once()
     mock_setup_boot.assert_called_once()
 
 
@@ -1087,7 +1085,7 @@ def test_setup_automation_linux_reconfigure_no_reboot(mocker):
     config = {}
     setup_config._setup_automation(config, False, lambda _: True)
 
-    mock_remove_cron.assert_called_once()
+    mock_remove_cron.assert_not_called()
     mock_remove_reboot.assert_called_once()
     mock_setup_cron.assert_called_once_with("hourly")
 

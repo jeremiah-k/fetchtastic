@@ -12,6 +12,7 @@ import shutil
 import string
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
@@ -1760,10 +1761,7 @@ def _setup_automation(
 
             if boot_script_exists:
                 if boot_prompt:
-                    remove_boot_script()
-                    print("Existing boot script removed for reconfiguration.")
                     setup_boot_script()
-                    print("Boot script has been reconfigured.")
                 else:
                     print("Boot script configuration left unchanged.")
             elif setup_boot:
@@ -1800,16 +1798,15 @@ def _setup_automation(
                     )
 
                     # All prompts for this branch are finished; mutate now.
-                    remove_cron_job()
-                    remove_reboot_cron_job()
-                    print("Existing cron jobs removed for reconfiguration.")
                     _configure_cron_job(
-                        install_crond_needed=False, frequency=cron_frequency
+                        install_crond_needed=False,
+                        remove_existing_on_none=True,
+                        frequency=cron_frequency,
                     )
                     if setup_reboot:
                         setup_reboot_cron_job()
-                        print("Reboot cron job has been set up.")
                     else:
+                        remove_reboot_cron_job()
                         print("Reboot cron job will not be set up.")
                 else:
                     print("Cron job configurations left unchanged.")
@@ -3278,12 +3275,21 @@ def setup_cron_job(frequency: str = "hourly", *, crontab_path: str = "crontab") 
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env={**os.environ, "LC_ALL": "C"},
             timeout=CRON_COMMAND_TIMEOUT_SECONDS,  # Add timeout to prevent hanging
         )
-        if result.returncode != 0:
+        if result.returncode == 0:
+            existing_cron = result.stdout.strip()
+        elif (
+            result.returncode == 1
+            and not result.stdout.strip()
+            and isinstance(result.stderr, str)
+            and result.stderr.strip().startswith("no crontab for ")
+        ):
             existing_cron = ""
         else:
-            existing_cron = result.stdout.strip()
+            logger.error("Could not read current crontab; leaving it unchanged")
+            return
 
         # Remove existing Fetchtastic cron jobs (excluding @reboot ones)
         cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
@@ -3420,34 +3426,44 @@ def setup_boot_script() -> None:
         print(
             "Please install Termux:Boot from F-Droid and run it once to enable boot scripts."
         )
-    # Write the boot script
-    with open(boot_script, "w") as f:
-        f.write("#!/data/data/com.termux/files/usr/bin/sh\n")
-        prefix = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
-        start_services = os.path.join(prefix, "etc", "profile.d", "start-services.sh")
-        quoted_start_services = shlex.quote(start_services)
-        f.write(f"if [ -f {quoted_start_services} ]; then\n")
-        f.write(f"    . {quoted_start_services}\n")
-        f.write("fi\n")
-        f.write("sleep 30\n")
-        f.write(f"{shlex.quote(fetchtastic_path)} download\n")
-    os.chmod(boot_script, 0o700)
+    # Stage the replacement beside the existing script. Do not truncate a
+    # working boot script if writing or replacing the new one fails.
+    prefix = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
+    start_services = os.path.join(prefix, "etc", "profile.d", "start-services.sh")
+    quoted_start_services = shlex.quote(start_services)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=boot_dir,
+            prefix=".fetchtastic-",
+            delete=False,
+        ) as f:
+            temp_path = f.name
+            f.write("#!/data/data/com.termux/files/usr/bin/sh\n")
+            f.write(f"if [ -f {quoted_start_services} ]; then\n")
+            f.write(f"    . {quoted_start_services}\n")
+            f.write("fi\n")
+            f.write("sleep 30\n")
+            f.write(f"{shlex.quote(fetchtastic_path)} download\n")
+        os.chmod(temp_path, 0o700)
+        os.replace(temp_path, boot_script)
+    except OSError as exc:
+        logger.error("Could not install Termux boot script: %s", exc)
+        return
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Could not remove staged boot script: %s", exc)
     print("Boot script created to run Fetchtastic on device boot.")
     print(
         "Note: The script may not run on boot until you have installed and run Termux:Boot at least once."
     )
-
-
-def remove_boot_script() -> None:
-    """
-    Delete the Termux boot script used to run Fetchtastic on device startup.
-
-    If the file ~/.termux/boot/fetchtastic.sh exists, it is removed; on non-Termux systems this function has no effect.
-    """
-    boot_script = os.path.expanduser("~/.termux/boot/fetchtastic.sh")
-    if os.path.exists(boot_script):
-        os.remove(boot_script)
-        print("Boot script removed.")
 
 
 @cron_command_required
@@ -3475,12 +3491,21 @@ def setup_reboot_cron_job(*, crontab_path: str = "crontab") -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env={**os.environ, "LC_ALL": "C"},
             timeout=CRON_COMMAND_TIMEOUT_SECONDS,
         )
-        if result.returncode != 0:
+        if result.returncode == 0:
+            existing_cron = result.stdout.strip()
+        elif (
+            result.returncode == 1
+            and not result.stdout.strip()
+            and isinstance(result.stderr, str)
+            and result.stderr.strip().startswith("no crontab for ")
+        ):
             existing_cron = ""
         else:
-            existing_cron = result.stdout.strip()
+            logger.error("Could not read current crontab; leaving it unchanged")
+            return
 
         # Remove existing @reboot Fetchtastic cron jobs
         cron_lines = [line for line in existing_cron.splitlines() if line.strip()]
@@ -3517,6 +3542,12 @@ def setup_reboot_cron_job(*, crontab_path: str = "crontab") -> None:
                 text=True,
             )
             process.communicate(input=new_cron, timeout=CRON_COMMAND_TIMEOUT_SECONDS)
+            if process.returncode != 0:
+                logger.error(
+                    "Failed to install reboot cron job: crontab exited with status %s",
+                    process.returncode,
+                )
+                return
             print("Reboot cron job added to run Fetchtastic on system startup.")
         except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError) as exc:
             logger.error(
