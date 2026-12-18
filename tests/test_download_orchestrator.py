@@ -71,6 +71,9 @@ class TestDownloadOrchestrator:
         orch.firmware_downloader.download_dir = "/tmp/test"
         orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
         orch.firmware_downloader.get_zips_needing_extraction = Mock(return_value=[])
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
+        )
         orch.firmware_downloader.last_releases_fetch_failed = False
 
         def _collect_non_revoked(*, initial_releases, current_fetch_limit, **_unused):
@@ -1669,6 +1672,9 @@ class TestDownloadOrchestrator:
         orch.firmware_downloader.collect_non_revoked_releases = Mock(
             return_value=([newer, older], [newer, older], 8)
         )
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
+        )
         orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
 
         with (
@@ -1712,6 +1718,9 @@ class TestDownloadOrchestrator:
         )
         orch.firmware_downloader.collect_non_revoked_releases = Mock(
             return_value=([newer, older], [newer, older], 8)
+        )
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
         )
         orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
 
@@ -1765,6 +1774,9 @@ class TestDownloadOrchestrator:
         )
         orch.firmware_downloader.collect_non_revoked_releases = Mock(
             return_value=([newer, older], [newer, older], 8)
+        )
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
         )
         orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
 
@@ -1885,6 +1897,9 @@ class TestDownloadOrchestrator:
         )
         orch.firmware_downloader.collect_non_revoked_releases = Mock(
             return_value=([newer, older], [newer, older], 8)
+        )
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
         )
         orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
 
@@ -2119,6 +2134,9 @@ class TestDownloadOrchestrator:
         orch.firmware_downloader.collect_non_revoked_releases = Mock(
             return_value=([newer, older], [newer, older], 8)
         )
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
+        )
         orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
 
         with (
@@ -2165,6 +2183,9 @@ class TestDownloadOrchestrator:
         orch.firmware_downloader.collect_non_revoked_releases = Mock(
             return_value=([older, newer], [older, newer], 8)
         )
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
+        )
         orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
 
         with (
@@ -2177,6 +2198,144 @@ class TestDownloadOrchestrator:
             orch._process_firmware_downloads()
 
         mock_pointer.assert_called_once_with(newer)
+
+    def test_process_firmware_downloads_partial_selection_blocks_latest_after_download(
+        self, tmp_path
+    ):
+        """A release that satisfies only part of the selection never becomes latest."""
+        config = {
+            "DOWNLOAD_DIR": str(tmp_path),
+            "SAVE_APKS": False,
+            "SAVE_FIRMWARE": True,
+            "CHECK_FIRMWARE_PRERELEASES": False,
+            "SELECTED_FIRMWARE_ASSETS": ["rak4631", "tdeck2"],
+            "EXCLUDE_PATTERNS": [],
+            "GITHUB_TOKEN": "test_token",
+            "FIRMWARE_VERSIONS_TO_KEEP": 2,
+            "KEEP_LAST_BETA": False,
+            "FILTER_REVOKED_RELEASES": False,
+            "AUTO_EXTRACT": False,
+            "CREATE_LATEST_SYMLINKS": True,
+        }
+        orch = DownloadOrchestrator(config)
+        payload = Mock()
+        payload.name = "firmware-nrf52840-2.7.26.54e0d8d.zip"
+        newer = Release(tag_name="v2.0.0", prerelease=False, assets=[payload])
+        older = Release(tag_name="v1.0.0", prerelease=False, assets=[payload])
+        orch.firmware_downloader.get_releases = Mock(return_value=[newer, older])
+        orch.firmware_downloader.is_release_complete = Mock(return_value=False)
+        orch.firmware_downloader.should_download_release = Mock(return_value=True)
+        orch.firmware_downloader.download_repo_prerelease_firmware = Mock(
+            return_value=([], [], None, None)
+        )
+        orch.firmware_downloader.collect_non_revoked_releases = Mock(
+            return_value=([newer, older], [newer, older], 8)
+        )
+        orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
+        unmatched_report = (
+            "selected firmware pattern 'tdeck2' names board 'tdeck2' "
+            "(architecture esp32s3) but matches no release assets"
+        )
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            side_effect=lambda release: unmatched_report if release is newer else None
+        )
+
+        with (
+            patch.object(orch, "_download_firmware_release", return_value=True),
+            patch.object(
+                orch.firmware_downloader,
+                "update_latest_pointer_for_release",
+            ) as mock_pointer,
+        ):
+            orch._process_firmware_downloads()
+
+        # The fully matched older release still wins the latest pointer.
+        mock_pointer.assert_called_once_with(older)
+
+    def test_process_firmware_downloads_partial_selection_blocks_latest_when_complete(
+        self, tmp_path, mocker
+    ):
+        """An already-complete release with an unmatched selection is never latest."""
+        config = {
+            "DOWNLOAD_DIR": str(tmp_path),
+            "SAVE_APKS": False,
+            "SAVE_FIRMWARE": True,
+            "CHECK_FIRMWARE_PRERELEASES": False,
+            "SELECTED_FIRMWARE_ASSETS": ["rak4631", "tdeck2"],
+            "EXCLUDE_PATTERNS": [],
+            "GITHUB_TOKEN": "test_token",
+            "FIRMWARE_VERSIONS_TO_KEEP": 1,
+            "KEEP_LAST_BETA": False,
+            "FILTER_REVOKED_RELEASES": False,
+            "AUTO_EXTRACT": False,
+            "CREATE_LATEST_SYMLINKS": True,
+        }
+        orch = DownloadOrchestrator(config)
+        payload = Mock()
+        payload.name = "firmware-nrf52840-2.7.26.54e0d8d.zip"
+        release = Release(tag_name="v2.0.0", prerelease=False, assets=[payload])
+        orch.firmware_downloader.get_releases = Mock(return_value=[release])
+        orch.firmware_downloader.is_release_complete = Mock(return_value=True)
+        orch.firmware_downloader.should_download_release = Mock(return_value=True)
+        orch.firmware_downloader.download_repo_prerelease_firmware = Mock(
+            return_value=([], [], None, None)
+        )
+        orch.firmware_downloader.collect_non_revoked_releases = Mock(
+            return_value=([release], [release], 8)
+        )
+        orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=(
+                "selected firmware pattern 'tdeck2' names board 'tdeck2' "
+                "(architecture esp32s3) but matches no release assets"
+            )
+        )
+        mock_logger = mocker.patch("fetchtastic.download.orchestrator.logger")
+
+        with patch.object(
+            orch.firmware_downloader,
+            "update_latest_pointer_for_release",
+        ) as mock_pointer:
+            orch._process_firmware_downloads()
+
+        mock_pointer.assert_not_called()
+        warning_text = " ".join(
+            str(call.args) for call in mock_logger.warning.call_args_list
+        )
+        assert "Firmware selection failure" in warning_text
+        assert "tdeck2" in warning_text
+
+    def test_download_firmware_release_partial_match_warns_but_downloads(
+        self, orchestrator, mocker
+    ):
+        """A partial match still downloads what matched and reports the rest."""
+        release = Mock(spec=Release)
+        release.tag_name = "v2.7.26.54e0d8d"
+        asset = Mock()
+        asset.name = "firmware-nrf52840-2.7.26.54e0d8d.zip"
+        release.assets = [asset]
+        mock_result = Mock(spec=DownloadResult)
+        mock_result.success = True
+        orchestrator.firmware_downloader.download_manifests.return_value = []
+        orchestrator.firmware_downloader.should_download_release.return_value = True
+        orchestrator.firmware_downloader.download_firmware.return_value = mock_result
+        orchestrator.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=(
+                "selected firmware pattern 'tdeck2' names board 'tdeck2' "
+                "(architecture esp32s3) but matches no release assets"
+            )
+        )
+        mock_logger = mocker.patch("fetchtastic.download.orchestrator.logger")
+
+        result = orchestrator._download_firmware_release(release)
+
+        assert result is True
+        orchestrator.firmware_downloader.download_firmware.assert_called_once()
+        warning_text = " ".join(
+            str(call.args) for call in mock_logger.warning.call_args_list
+        )
+        assert "Firmware selection failure" in warning_text
+        assert "tdeck2" in warning_text
 
     def test_download_firmware_release_no_assets_matched(self, orchestrator):
         """Firmware download should return False when no assets match."""
@@ -4684,6 +4843,9 @@ class TestDownloadOrchestrator:
         orch.firmware_downloader.collect_non_revoked_releases = Mock(
             return_value=([newer, older], [newer, older], 8)
         )
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
+        )
         orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
         orch.firmware_downloader.download_manifests = Mock(return_value=[])
 
@@ -5039,6 +5201,9 @@ class TestFirmwareSummaryUsesSelectedReleases:
         orch.firmware_downloader.download_dir = "/tmp/test"
         orch.firmware_downloader.is_release_revoked = Mock(return_value=False)
         orch.firmware_downloader.get_zips_needing_extraction = Mock(return_value=[])
+        orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+            return_value=None
+        )
 
         def _collect_non_revoked(*, initial_releases, current_fetch_limit, **_unused):
             return initial_releases, initial_releases, current_fetch_limit

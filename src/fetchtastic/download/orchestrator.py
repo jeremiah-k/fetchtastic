@@ -1180,7 +1180,22 @@ class DownloadOrchestrator:
                             ):
                                 any_firmware_downloaded = True
 
-                    if self._has_selected_non_manifest_firmware_asset(release):
+                    unmatched_selection = (
+                        self.firmware_downloader.describe_unmatched_firmware_selection(
+                            release
+                        )
+                    )
+                    if unmatched_selection:
+                        logger.warning(
+                            "Firmware selection failure for release %s: %s",
+                            release.tag_name,
+                            unmatched_selection,
+                        )
+                        logger.debug(
+                            "Skipping firmware release %s as latest candidate because selected firmware patterns are unmatched",
+                            release.tag_name,
+                        )
+                    elif self._has_selected_non_manifest_firmware_asset(release):
                         successful_firmware_releases.append(release)
                     else:
                         logger.debug(
@@ -1199,7 +1214,13 @@ class DownloadOrchestrator:
                     self.firmware_downloader.ensure_release_notes(release)
                     if self._download_firmware_release(release):
                         any_firmware_downloaded = True
-                        if self._has_selected_non_manifest_firmware_asset(release):
+                        if (
+                            self._has_selected_non_manifest_firmware_asset(release)
+                            and self.firmware_downloader.describe_unmatched_firmware_selection(
+                                release
+                            )
+                            is None
+                        ):
                             successful_firmware_releases.append(release)
 
             update_pointer = getattr(
@@ -1802,6 +1823,14 @@ class DownloadOrchestrator:
                 )
             ]
 
+            # Unmatched selections are evaluated on every release, matched
+            # or not: a partial match must never silently satisfy the
+            # selection, and the caller uses the same verdict to deny the
+            # release latest eligibility.
+            unmatched_selection = (
+                self.firmware_downloader.describe_unmatched_firmware_selection(release)
+            )
+
             if not assets_to_download:
                 if manifest_results:
                     logger.info(
@@ -1816,11 +1845,6 @@ class DownloadOrchestrator:
                 # Zero-match selections are reported as explicit failures so
                 # a legacy board token that matches no release asset is never
                 # silently skipped.
-                unmatched_selection = (
-                    self.firmware_downloader.describe_unmatched_firmware_selection(
-                        release
-                    )
-                )
                 if unmatched_selection:
                     logger.warning(
                         "Firmware selection failure for release %s: %s",
@@ -1828,6 +1852,13 @@ class DownloadOrchestrator:
                         unmatched_selection,
                     )
                 return False
+
+            if unmatched_selection:
+                logger.warning(
+                    "Firmware selection failure for release %s: %s",
+                    release.tag_name,
+                    unmatched_selection,
+                )
 
             # Download each asset in the release
             for asset in assets_to_download:
