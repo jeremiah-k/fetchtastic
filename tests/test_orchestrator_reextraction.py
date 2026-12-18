@@ -57,6 +57,11 @@ def orch(tmp_path):
     orch.firmware_downloader.cleanup_superseded_prereleases = Mock()
     orch.firmware_downloader.is_release_complete = Mock(return_value=True)
     orch.firmware_downloader.download_manifests = Mock(return_value=[])
+    # Mock downloaders otherwise report every selection as unmatched, which
+    # would block the release from the latest pointer under test.
+    orch.firmware_downloader.describe_unmatched_firmware_selection = Mock(
+        return_value=None
+    )
 
     def _collect_non_revoked(*, initial_releases, current_fetch_limit, **_unused):
         return initial_releases, initial_releases, current_fetch_limit
