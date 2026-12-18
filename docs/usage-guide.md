@@ -327,7 +327,7 @@ Selection uses `EXTRACT_PATTERNS` (the same extraction patterns used for prerele
 
 With `fetchtastic download --bootloaders` (one run) or `CHECK_BOOTLOADERS: true` in the configuration (persistent, default off), Fetchtastic also fetches verified nRF52 bootloader releases from the Meshtastic-maintained nRF52_Bootloader fork for the firmware targets you already selected. Each supported target gets the `update-..._nosd.uf2` update image and the BLE DFU zip in `bootloaders/<tag>/`, alongside `firmware/`, both SHA-256 verified against the manifest.
 
-Retention removes only superseded releases recorded and still verified by Fetchtastic; unrecognized files and directories are preserved. Targets the manifest does not cover are reported and skipped — never guessed.
+Retention keeps the tracked current release plus the newest managed releases within the `BOOTLOADER_VERSIONS_TO_KEEP` window (default `1`, minimum `1`), and removes only superseded releases recorded and still verified by Fetchtastic; unrecognized files and directories are preserved. Targets the manifest does not cover are reported and skipped — never guessed.
 
 Fetchtastic downloads bootloaders; it never flashes them, and it never modifies firmware app files.
 

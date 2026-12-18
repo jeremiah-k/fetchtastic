@@ -27,6 +27,7 @@ from fetchtastic.constants import (
     CRON_COMMAND_TIMEOUT_SECONDS,
     DEFAULT_APP_SNAPSHOT_VERSIONS_TO_KEEP,
     DEFAULT_APP_VERSIONS_TO_KEEP,
+    DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP,
     DEFAULT_CHECK_APP_PRERELEASES,
     DEFAULT_CHECK_APP_SNAPSHOTS,
     DEFAULT_CHECK_BOOTLOADERS,
@@ -1255,6 +1256,7 @@ def _setup_firmware(
             - CHECK_PRERELEASES: whether to check for pre-release firmware
             - SELECTED_PRERELEASE_ASSETS: list of asset patterns selected for pre-release downloads
             - CHECK_BOOTLOADERS: whether to opt in to nRF52 bootloader downloads
+            - BOOTLOADER_VERSIONS_TO_KEEP: number of bootloader release directories to retain
     """
 
     # --- Stable Firmware Releases ---
@@ -1543,6 +1545,32 @@ def _setup_firmware(
             "Bootloader targets are matched from your firmware selection and "
             "extraction board patterns."
         )
+        if sys.stdin.isatty():
+            # Explicit retention prompt. Minimum 1; Enter preserves the current
+            # valid value; invalid/zero/negative preserves it with a warning.
+            # Non-interactive runs skip this prompt, and disabling bootloaders
+            # skips the block, so a previously stored valid preference is
+            # retained for a future enable.
+            bootloader_keep_raw = config.get(
+                "BOOTLOADER_VERSIONS_TO_KEEP",
+                DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP,
+            )
+            parsed_current = _parse_non_negative_int(bootloader_keep_raw)
+            if parsed_current is None or parsed_current < 1:
+                parsed_current = DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP
+            bootloader_keep_input = _safe_input(
+                f"\nHow many bootloader releases would you like to keep? "
+                f"(current: {parsed_current}): ",
+                default=str(parsed_current),
+            ).strip()
+            parsed_keep = _parse_non_negative_int(bootloader_keep_input)
+            if parsed_keep is not None and parsed_keep >= 1:
+                config["BOOTLOADER_VERSIONS_TO_KEEP"] = parsed_keep
+            elif not bootloader_keep_input:
+                config["BOOTLOADER_VERSIONS_TO_KEEP"] = parsed_current
+            else:
+                print("Invalid value — keeping current value. Minimum is 1.")
+                config["BOOTLOADER_VERSIONS_TO_KEEP"] = parsed_current
 
     return config
 
