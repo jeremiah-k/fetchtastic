@@ -42,8 +42,8 @@ def test_fetch_firmware_assets(mocker, mock_firmware_assets):
     assert "some-other-file.txt" not in assets
 
 
-def test_fetch_firmware_assets_lists_only_firmware_zips(mocker):
-    """The menu offers firmware-*.zip archives only; manifests and tooling are excluded."""
+def test_fetch_firmware_assets_lists_only_zip_archives(mocker):
+    """The menu offers every ZIP archive; manifests and non-zip files are excluded."""
     mock_response = mocker.MagicMock()
     mock_response.json.return_value = [
         {
@@ -51,13 +51,13 @@ def test_fetch_firmware_assets_lists_only_firmware_zips(mocker):
                 {"name": "firmware-esp32s3-2.7.26.54e0d8d.zip"},
                 {"name": "firmware-rak4631-2.7.4.c1f4f79.zip"},
                 {"name": "FIRMWARE-ESP32-2.7.26.54E0D8D-OTA.ZIP"},
-                {"name": "firmware-2.7.26.54e0d8d.json"},
-                {"name": "firmware-2.7.26.54e0d8d.msi"},
                 {"name": "debug-elfs-nrf52840-2.7.26.54e0d8d.zip"},
-                {"name": "meshtasticd_2.7.26.29100.local54e0d8d_amd64.deb"},
                 {"name": "meshtasticd-2.7.26.29100.local54e0d8d-src.zip"},
                 {"name": "platformio-deps-2.7.26.zip"},
                 {"name": "littlefs-2.7.26.zip"},
+                {"name": "firmware-2.7.26.54e0d8d.json"},
+                {"name": "firmware-2.7.26.54e0d8d.msi"},
+                {"name": "meshtasticd_2.7.26.29100.local54e0d8d_amd64.deb"},
                 {"name": "some-other-file.txt"},
             ]
         }
@@ -70,8 +70,12 @@ def test_fetch_firmware_assets_lists_only_firmware_zips(mocker):
 
     assert assets == [
         "FIRMWARE-ESP32-2.7.26.54E0D8D-OTA.ZIP",
+        "debug-elfs-nrf52840-2.7.26.54e0d8d.zip",
         "firmware-esp32s3-2.7.26.54e0d8d.zip",
         "firmware-rak4631-2.7.4.c1f4f79.zip",
+        "littlefs-2.7.26.zip",
+        "meshtasticd-2.7.26.29100.local54e0d8d-src.zip",
+        "platformio-deps-2.7.26.zip",
     ]
 
 
