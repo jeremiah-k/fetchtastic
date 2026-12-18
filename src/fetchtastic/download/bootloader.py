@@ -44,6 +44,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urljoin, urlsplit
 
 import requests  # type: ignore[import-untyped]
+from packaging.version import InvalidVersion, Version
 
 from fetchtastic.constants import (
     BOOTLOADER_HTTP_MAX_RETRIES,
@@ -51,6 +52,7 @@ from fetchtastic.constants import (
     BOOTLOADER_TRACKING_JSON_FILE,
     BOOTLOADERS_DIR_NAME,
     DEFAULT_BACKOFF_FACTOR,
+    DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP,
     DEFAULT_CHECK_BOOTLOADERS,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CREATE_LATEST_SYMLINKS,
@@ -664,12 +666,36 @@ def _verified_asset(path: str, digest: str) -> bool:
 _MANAGED_MARKER = ".fetchtastic-bootloader.json"
 
 
+def _sort_release_tags_newest_first(tags: List[str]) -> List[str]:
+    """
+    Order release tags newest-first for retention windows.
+
+    Version-parseable tags sort by parsed version, newest first, with the tag
+    name breaking ties so the order never depends on directory scan order.
+    Tags that do not parse as versions rank below every versioned tag,
+    ascending by name, so retention capacity is always spent on rankable
+    releases first and unrankable managed releases are removed first when
+    the window is exhausted.
+    """
+    versioned: List[Tuple[Version, str]] = []
+    unversioned: List[str] = []
+    for tag in tags:
+        try:
+            versioned.append((Version(tag), tag))
+        except InvalidVersion:
+            unversioned.append(tag)
+    versioned.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    unversioned.sort()
+    return [tag for _, tag in versioned] + unversioned
+
+
 class BootloaderDownloader(BaseDownloader):
     """
     Downloads and maintains verified nRF52 bootloader releases.
 
     Storage layout: ``bootloaders/<tag>/<asset>`` alongside ``firmware/``
-    with a keep-1 retention policy for exclusively managed releases, a
+    with a configurable retention window (``BOOTLOADER_VERSIONS_TO_KEEP``,
+    default 1: keep only the latest tag) for exclusively managed releases, a
     ``latest`` pointer inside ``bootloaders/``, and release tracking in
     the shared cache directory.
     """
@@ -1298,9 +1324,39 @@ class BootloaderDownloader(BaseDownloader):
     def _get_current_iso_timestamp(self) -> str:
         return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
+    def _bootloader_versions_to_keep(self) -> int:
+        """Resolve ``BOOTLOADER_VERSIONS_TO_KEEP`` with a minimum of 1.
+
+        Only integer values are honored: floats would truncate silently and
+        booleans would read as 1, so every non-integer type warns and falls
+        back to the default. Below-minimum values fall back the same way.
+        """
+        raw = self.config.get(
+            "BOOTLOADER_VERSIONS_TO_KEEP", DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP
+        )
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            logger.warning(
+                "Invalid BOOTLOADER_VERSIONS_TO_KEEP value %r, using default %s",
+                raw,
+                DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP,
+            )
+            return DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP
+        if raw < 1:
+            logger.warning(
+                "BOOTLOADER_VERSIONS_TO_KEEP value %s is below the minimum of 1, "
+                "using default %s",
+                raw,
+                DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP,
+            )
+            return DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP
+        return raw
+
     def cleanup_superseded_bootloaders(self, current_tag: str) -> int:
         """
-        Keep-1 retention: remove verified, recorded superseded releases only.
+        Retention cleanup: remove verified, recorded releases that fall outside
+        the ``BOOTLOADER_VERSIONS_TO_KEEP`` window. The tracked ``current_tag``
+        release is always kept, and up to ``keep - 1`` additional newest managed
+        releases survive (the default of 1 keeps only the current release).
         Leave unmarked directories and releases containing other files alone.
 
         Safety: symlinked managed ancestors abort the cleanup, only
@@ -1308,16 +1364,25 @@ class BootloaderDownloader(BaseDownloader):
         are unlinked (never recursively delete a directory), and an invalid or
         dangling ``latest`` pointer is removed. Returns the count removed.
         """
-        return self.cleanup_managed_releases(self.download_dir, current_tag)
+        return self.cleanup_managed_releases(
+            self.download_dir, current_tag, keep=self._bootloader_versions_to_keep()
+        )
 
     @classmethod
     def cleanup_managed_releases(
-        cls, download_dir: str, current_tag: Optional[str] = None
+        cls,
+        download_dir: str,
+        current_tag: Optional[str] = None,
+        keep: int = DEFAULT_BOOTLOADER_VERSIONS_TO_KEEP,
     ) -> int:
-        """Remove exclusively verified managed releases, retaining current_tag if given.
+        """Remove exclusively verified managed releases.
 
-        Explicit clean uses the same ownership proof as automatic retention.
-        It must not claim an unrelated directory merely named bootloaders.
+        With ``current_tag`` given, the retention window keeps that release
+        plus up to ``keep - 1`` additional newest managed releases; ``keep`` is
+        clamped to a minimum of 1. Explicit clean (``current_tag=None``)
+        ignores the window and removes every managed release. Both paths use
+        the same ownership proof and must not claim an unrelated directory
+        merely named bootloaders.
         """
         download_dir = os.path.normpath(download_dir)
         root = os.path.join(download_dir, BOOTLOADERS_DIR_NAME)
@@ -1344,6 +1409,7 @@ class BootloaderDownloader(BaseDownloader):
         except OSError as exc:
             logger.warning("Could not scan bootloader directory %s: %s", root, exc)
             return 0
+        candidates: List[Tuple[str, Dict[str, str]]] = []
         for entry in entries:
             if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                 continue
@@ -1357,10 +1423,6 @@ class BootloaderDownloader(BaseDownloader):
             try:
                 if set(os.listdir(entry.path)) != set(assets) | {_MANAGED_MARKER}:
                     continue
-                for name in assets:
-                    os.unlink(os.path.join(entry.path, name))
-                os.unlink(os.path.join(entry.path, _MANAGED_MARKER))
-                os.rmdir(entry.path)
             except OSError as exc:
                 logger.warning(
                     "Could not remove superseded bootloader release %s: %s",
@@ -1368,8 +1430,40 @@ class BootloaderDownloader(BaseDownloader):
                     exc,
                 )
                 continue
+            candidates.append((entry.name, assets))
+
+        if current_tag is None:
+            removal = dict(candidates)
+        else:
+            ordered = _sort_release_tags_newest_first([name for name, _ in candidates])
+            retain = set(ordered[: max(keep, 1) - 1])
+            removal = {
+                name: assets for name, assets in candidates if name not in retain
+            }
+
+        for name, assets in removal.items():
+            tag_dir = os.path.join(root, name)
+            # Re-verify the recorded digests immediately before unlinking: a
+            # release modified after the scan is left alone instead of
+            # deleted under this cleanup.
+            if cls._managed_assets(tag_dir, name) != assets:
+                logger.debug(
+                    "Bootloader release %s changed during cleanup; leaving it alone",
+                    name,
+                )
+                continue
+            try:
+                for asset_name in assets:
+                    os.unlink(os.path.join(tag_dir, asset_name))
+                os.unlink(os.path.join(tag_dir, _MANAGED_MARKER))
+                os.rmdir(tag_dir)
+            except OSError as exc:
+                logger.warning(
+                    "Could not remove superseded bootloader release %s: %s", name, exc
+                )
+                continue
             removed += 1
-            removed_tags.add(entry.name)
+            removed_tags.add(name)
 
         # A latest pointer that survived cleanup must not dangle: remove it
         # only when its target is a release removed by this cleanup, or when

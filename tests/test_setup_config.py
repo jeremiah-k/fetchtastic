@@ -2411,8 +2411,9 @@ def test_setup_firmware_interactive_bootloader_opt_in(mock_input):
     """Interactive firmware setup exposes the bootloader opt-in."""
     config = {}
 
-    # Inputs: suffix, versions, keep-beta, auto-extract, prerelease, nightly, bootloaders
-    mock_input.side_effect = ["n", "2", "n", "n", "n", "n", "y"]
+    # Inputs: suffix, versions, keep-beta, auto-extract, prerelease, nightly,
+    # bootloaders, retention
+    mock_input.side_effect = ["n", "2", "n", "n", "n", "n", "y", "1"]
 
     with (
         patch("sys.stdin.isatty", return_value=True),
@@ -2423,6 +2424,130 @@ def test_setup_firmware_interactive_bootloader_opt_in(mock_input):
         )
 
     assert result["CHECK_BOOTLOADERS"] is True
+    assert result["BOOTLOADER_VERSIONS_TO_KEEP"] == 1
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+@patch("builtins.input")
+def test_setup_firmware_bootloader_retention_prompt(mock_input):
+    """Interactive bootloader enablement prompts for versions to keep."""
+    config = {}
+
+    # Inputs: suffix, versions, keep-beta, auto-extract, prerelease, nightly,
+    # bootloaders, retention
+    mock_input.side_effect = ["n", "2", "n", "n", "n", "n", "y", "3"]
+
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch.dict(os.environ, {"CI": ""}),
+    ):
+        result = setup_config._setup_firmware(
+            config, is_first_run=True, default_versions=2
+        )
+
+    assert result["CHECK_BOOTLOADERS"] is True
+    assert result["BOOTLOADER_VERSIONS_TO_KEEP"] == 3
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+@patch("builtins.input")
+def test_setup_firmware_bootloader_retention_empty_enter_preserves_current(
+    mock_input,
+):
+    """Pressing Enter at the bootloader retention prompt keeps the stored value."""
+    config = {"BOOTLOADER_VERSIONS_TO_KEEP": 4}
+
+    # Inputs: suffix, versions, keep-beta, auto-extract, prerelease, nightly,
+    # bootloaders, retention (empty)
+    mock_input.side_effect = ["n", "2", "n", "n", "n", "n", "y", ""]
+
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch.dict(os.environ, {"CI": ""}),
+    ):
+        result = setup_config._setup_firmware(
+            config, is_first_run=True, default_versions=2
+        )
+
+    assert result["CHECK_BOOTLOADERS"] is True
+    assert result["BOOTLOADER_VERSIONS_TO_KEEP"] == 4
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+@pytest.mark.parametrize("raw", ["0", "-2", "abc"])
+@patch("builtins.input")
+def test_setup_firmware_bootloader_retention_invalid_keeps_current(
+    mock_input, capsys, raw
+):
+    """Invalid retention input keeps the stored value and reports the minimum."""
+    config = {"BOOTLOADER_VERSIONS_TO_KEEP": 4}
+
+    # Inputs: suffix, versions, keep-beta, auto-extract, prerelease, nightly,
+    # bootloaders, retention (invalid)
+    mock_input.side_effect = ["n", "2", "n", "n", "n", "n", "y", raw]
+
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch.dict(os.environ, {"CI": ""}),
+    ):
+        result = setup_config._setup_firmware(
+            config, is_first_run=True, default_versions=2
+        )
+
+    assert result["CHECK_BOOTLOADERS"] is True
+    assert result["BOOTLOADER_VERSIONS_TO_KEEP"] == 4
+    assert "Minimum is 1" in capsys.readouterr().out
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+@patch("builtins.input")
+def test_setup_firmware_bootloader_retention_invalid_stored_value_uses_default(
+    mock_input,
+):
+    """An unparseable stored retention value prompts with the default of 1."""
+    config = {"BOOTLOADER_VERSIONS_TO_KEEP": "oops"}
+
+    # Inputs: suffix, versions, keep-beta, auto-extract, prerelease, nightly,
+    # bootloaders, retention (empty)
+    mock_input.side_effect = ["n", "2", "n", "n", "n", "n", "y", ""]
+
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch.dict(os.environ, {"CI": ""}),
+    ):
+        result = setup_config._setup_firmware(
+            config, is_first_run=True, default_versions=2
+        )
+
+    assert result["CHECK_BOOTLOADERS"] is True
+    assert result["BOOTLOADER_VERSIONS_TO_KEEP"] == 1
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+@patch("builtins.input")
+def test_setup_firmware_bootloader_disabled_retains_retention_preference(mock_input):
+    """Disabling bootloaders preserves a stored retention preference."""
+    config = {"CHECK_BOOTLOADERS": True, "BOOTLOADER_VERSIONS_TO_KEEP": 4}
+
+    # Inputs: suffix, versions, keep-beta, auto-extract, prerelease, nightly,
+    # bootloaders (disabled; no retention prompt)
+    mock_input.side_effect = ["n", "2", "n", "n", "n", "n", "n"]
+
+    with (
+        patch("sys.stdin.isatty", return_value=True),
+        patch.dict(os.environ, {"CI": ""}),
+    ):
+        result = setup_config._setup_firmware(
+            config, is_first_run=True, default_versions=2
+        )
+
+    assert result["CHECK_BOOTLOADERS"] is False
+    assert result["BOOTLOADER_VERSIONS_TO_KEEP"] == 4
 
 
 @pytest.mark.configuration
@@ -2439,6 +2564,7 @@ def test_setup_firmware_noninteractive_preserves_bootloader_setting(mock_input):
         )
 
     assert result["CHECK_BOOTLOADERS"] is True
+    assert "BOOTLOADER_VERSIONS_TO_KEEP" not in result
 
 
 @pytest.mark.configuration
@@ -3510,7 +3636,10 @@ def test_setup_downloads_full_flow_firmware_section_contiguous(mocker):
             return "n"
         if "snapshot debug builds" in lowered:
             events.append(("event", "app-snapshot"))
-            return "n"
+            return "y"
+        if "snapshot builds would you like to keep" in lowered:
+            events.append(("event", "app-snapshot-retention"))
+            return "3"
         return "n"
 
     def mock_app_menu():
@@ -3537,12 +3666,29 @@ def test_setup_downloads_full_flow_firmware_section_contiguous(mocker):
         app_menu_idx < fw_menu_idx
     ), f"app-menu must precede firmware-menu; got: {labels}"
 
-    # All app-specific prompts must occur before firmware-menu.
-    for app_event in ("app-retention", "app-prerelease", "app-snapshot"):
+    # All app-specific prompts must occur before firmware-menu, including the
+    # snapshot retention prompt (it belongs to the client-app section, not
+    # between the firmware menu and the firmware section header).
+    for app_event in (
+        "app-retention",
+        "app-prerelease",
+        "app-snapshot",
+        "app-snapshot-retention",
+    ):
         idx = labels.index(app_event)
         assert (
             idx < fw_menu_idx
         ), f"{app_event} must precede firmware-menu; got: {labels}"
+
+    app_event_order = [
+        label for label in labels if label.startswith("app-") and label != "app-menu"
+    ]
+    assert app_event_order == [
+        "app-retention",
+        "app-prerelease",
+        "app-snapshot",
+        "app-snapshot-retention",
+    ], f"client-app prompts must read in section order; got: {app_event_order}"
 
     # No app-specific event after firmware-menu.
     app_events_after_fw = [

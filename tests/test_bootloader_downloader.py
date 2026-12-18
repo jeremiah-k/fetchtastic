@@ -11,6 +11,7 @@ touches the live manifest or release assets.
 
 import hashlib
 import json
+import logging
 import os
 from typing import Any, List, Optional
 
@@ -748,6 +749,174 @@ def test_cleanup_superseded_bootloaders_keeps_only_current(tmp_path) -> None:
     assert not (root / "2.5.0").exists()
     # The stale latest pointer is removed along with its target.
     assert not (root / "latest").is_symlink()
+
+
+def _make_managed_release(root, tag: str) -> None:
+    """Create a verified managed bootloader release directory for ``tag``."""
+    tag_dir = root / tag
+    tag_dir.mkdir(parents=True, exist_ok=True)
+    name = f"update-x_bootloader-{tag}_nosd.uf2"
+    (tag_dir / name).write_bytes(b"payload")
+    (tag_dir / ".fetchtastic-bootloader.json").write_text(
+        json.dumps({"tag": tag, "assets": {name: digest(b"payload")}})
+    )
+
+
+def test_cleanup_retention_keeps_newest_within_window(tmp_path) -> None:
+    downloader = make_downloader(tmp_path, {"BOOTLOADER_VERSIONS_TO_KEEP": 2})
+    root = tmp_path / "downloads" / "bootloaders"
+    for tag in ("2.4.0", "2.5.0", "2.6.0", "2.6.3"):
+        _make_managed_release(root, tag)
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 2
+    assert (root / "2.6.3").is_dir()
+    assert (root / "2.6.0").is_dir()
+    assert not (root / "2.5.0").exists()
+    assert not (root / "2.4.0").exists()
+
+
+def test_cleanup_retention_window_of_three(tmp_path) -> None:
+    downloader = make_downloader(tmp_path, {"BOOTLOADER_VERSIONS_TO_KEEP": 3})
+    root = tmp_path / "downloads" / "bootloaders"
+    for tag in ("2.4.0", "2.5.0", "2.6.0", "2.6.3"):
+        _make_managed_release(root, tag)
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 1
+    for tag in ("2.6.3", "2.6.0", "2.5.0"):
+        assert (root / tag).is_dir()
+    assert not (root / "2.4.0").exists()
+
+
+def test_cleanup_retention_always_keeps_current_tag(tmp_path) -> None:
+    # Downgrade: the tracked current release is older than every other
+    # managed release and still survives the retention window.
+    downloader = make_downloader(tmp_path, {"BOOTLOADER_VERSIONS_TO_KEEP": 2})
+    root = tmp_path / "downloads" / "bootloaders"
+    for tag in ("2.4.0", "2.6.0", "2.6.3"):
+        _make_managed_release(root, tag)
+    assert downloader.cleanup_superseded_bootloaders("2.4.0") == 1
+    assert (root / "2.4.0").is_dir()
+    assert (root / "2.6.3").is_dir()
+    assert not (root / "2.6.0").exists()
+
+
+@pytest.mark.parametrize("raw", [0, -3, "abc", None])
+def test_cleanup_retention_invalid_value_falls_back_to_keep_one(tmp_path, raw) -> None:
+    downloader = make_downloader(tmp_path, {"BOOTLOADER_VERSIONS_TO_KEEP": raw})
+    root = tmp_path / "downloads" / "bootloaders"
+    for tag in ("2.5.0", "2.6.0", "2.6.3"):
+        _make_managed_release(root, tag)
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 2
+    assert (root / "2.6.3").is_dir()
+    assert not (root / "2.5.0").exists()
+    assert not (root / "2.6.0").exists()
+
+
+def test_cleanup_retention_removes_unrankable_managed_tag_first(tmp_path) -> None:
+    # A managed tag that does not parse as a version sorts below every
+    # versioned tag: keep-1 still removes it, keep-2 keeps it when the
+    # window has room after the versioned releases.
+    root = tmp_path / "downloads" / "bootloaders"
+    _make_managed_release(root, "legacy-2026-01")
+    _make_managed_release(root, "2.6.3")
+    downloader = make_downloader(tmp_path)
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 1
+    assert not (root / "legacy-2026-01").exists()
+
+    _make_managed_release(root, "legacy-2026-01")
+    downloader = make_downloader(tmp_path, {"BOOTLOADER_VERSIONS_TO_KEEP": 2})
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 0
+    assert (root / "legacy-2026-01").is_dir()
+
+
+@pytest.mark.parametrize("raw", [2.9, True, "3", [2]])
+def test_cleanup_retention_non_integer_value_warns_and_falls_back_to_keep_one(
+    tmp_path, raw, caplog
+) -> None:
+    # Floats would truncate silently and booleans would read as 1, so every
+    # non-integer type warns and falls back to the default instead.
+    downloader = make_downloader(tmp_path, {"BOOTLOADER_VERSIONS_TO_KEEP": raw})
+    root = tmp_path / "downloads" / "bootloaders"
+    for tag in ("2.5.0", "2.6.0", "2.6.3"):
+        _make_managed_release(root, tag)
+    with caplog.at_level(logging.WARNING):
+        assert downloader.cleanup_superseded_bootloaders("2.6.3") == 2
+    assert (root / "2.6.3").is_dir()
+    assert not (root / "2.5.0").exists()
+    assert not (root / "2.6.0").exists()
+    assert any(
+        "Invalid BOOTLOADER_VERSIONS_TO_KEEP" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_cleanup_retention_breaks_equal_version_tie_by_tag_name(tmp_path) -> None:
+    # PEP 440 parses "2.6" and "2.6.0" as the same version; the tag name
+    # breaks the tie deterministically so the window never depends on
+    # directory scan order.
+    root = tmp_path / "downloads" / "bootloaders"
+    _make_managed_release(root, "2.6")
+    _make_managed_release(root, "2.6.0")
+    _make_managed_release(root, "2.4.0")
+    downloader = make_downloader(tmp_path, {"BOOTLOADER_VERSIONS_TO_KEEP": 2})
+    assert downloader.cleanup_superseded_bootloaders("2.4.0") == 1
+    assert (root / "2.6.0").is_dir()
+    assert not (root / "2.6").exists()
+    assert (root / "2.4.0").is_dir()
+
+
+def test_cleanup_retention_leaves_release_modified_after_scan(tmp_path, mocker) -> None:
+    # The removal pass re-verifies the recorded digests immediately before
+    # unlinking, so a release modified after the scan is left alone.
+    root = tmp_path / "downloads" / "bootloaders"
+    _make_managed_release(root, "2.4.0")
+    _make_managed_release(root, "2.5.0")
+    _make_managed_release(root, "2.6.3")
+    downloader = make_downloader(tmp_path)
+    real = BootloaderDownloader._managed_assets
+
+    def scan_then_tamper(path, tag):
+        result = real(path, tag)
+        if tag == "2.5.0":
+            for asset in root.joinpath("2.5.0").iterdir():
+                if asset.name != ".fetchtastic-bootloader.json":
+                    asset.write_bytes(asset.read_bytes() + b"tampered")
+        return result
+
+    mocker.patch.object(
+        BootloaderDownloader, "_managed_assets", side_effect=scan_then_tamper
+    )
+    assert downloader.cleanup_superseded_bootloaders("2.4.0") == 1
+    assert (root / "2.4.0").is_dir()
+    assert (root / "2.5.0").is_dir()
+    assert not (root / "2.6.3").exists()
+    assert (
+        root / "2.5.0" / "update-x_bootloader-2.5.0_nosd.uf2"
+    ).read_bytes().endswith(b"tampered")
+
+
+def test_cleanup_retention_latest_pointer_tracks_window(tmp_path) -> None:
+    downloader = make_downloader(tmp_path, {"BOOTLOADER_VERSIONS_TO_KEEP": 2})
+    root = tmp_path / "downloads" / "bootloaders"
+    for tag in ("2.5.0", "2.6.0", "2.6.3"):
+        _make_managed_release(root, tag)
+    (root / "latest").symlink_to("2.5.0")
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 1
+    assert not (root / "2.5.0").exists()
+    # The pointer followed its release out.
+    assert not (root / "latest").is_symlink()
+
+    (root / "latest").symlink_to("2.6.0")
+    assert downloader.cleanup_superseded_bootloaders("2.6.3") == 0
+    assert os.readlink(root / "latest") == "2.6.0"
+
+
+def test_explicit_clean_ignores_retention_window(tmp_path) -> None:
+    downloader = make_downloader(tmp_path, {"BOOTLOADER_VERSIONS_TO_KEEP": 3})
+    root = tmp_path / "bootloaders"
+    for tag in ("2.4.0", "2.5.0", "2.6.3"):
+        _make_managed_release(root, tag)
+    assert BootloaderDownloader.cleanup_managed_releases(str(tmp_path)) == 3
+    for tag in ("2.4.0", "2.5.0", "2.6.3"):
+        assert not (root / tag).exists()
 
 
 def test_cleanup_aborts_on_symlinked_root(tmp_path) -> None:

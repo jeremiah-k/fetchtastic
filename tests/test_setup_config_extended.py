@@ -217,6 +217,7 @@ def test_setup_downloads_apk_only(mocker, capsys):
             "2",
             "y",
             "y",
+            "2",  # Snapshot builds to keep
         ],
     )
 
@@ -232,6 +233,7 @@ def test_setup_downloads_apk_only(mocker, capsys):
     assert result_config["SAVE_CLIENT_APPS"] is True
     assert result_config["SAVE_FIRMWARE"] is False
     assert result_config["CHECK_APP_PRERELEASES"] is True
+    assert result_config["APP_SNAPSHOT_VERSIONS_TO_KEEP"] == 2
 
 
 @pytest.mark.configuration
@@ -314,6 +316,7 @@ def test_setup_downloads_apk_snapshot_enabled(mocker):
             "2",  # Versions to keep
             "n",  # App prereleases
             "y",  # App snapshots
+            "3",  # Snapshot builds to keep
         ],
     )
 
@@ -327,46 +330,63 @@ def test_setup_downloads_apk_snapshot_enabled(mocker):
     assert save_apks is True
     assert save_firmware is False
     assert result_config["CHECK_APP_SNAPSHOTS"] is True
-    assert "APP_SNAPSHOT_VERSIONS_TO_KEEP" in result_config
-    assert result_config["APP_SNAPSHOT_VERSIONS_TO_KEEP"] >= 1
+    assert result_config["APP_SNAPSHOT_VERSIONS_TO_KEEP"] == 3
 
 
 @pytest.mark.configuration
 @pytest.mark.unit
-def test_setup_client_app_prompts_for_snapshot_retention(monkeypatch):
+def test_setup_downloads_prompts_for_snapshot_retention(mocker):
+    """Snapshot retention is asked inside the client-app section of _setup_downloads."""
     config = {
         "SAVE_CLIENT_APPS": True,
-        "SAVE_APKS": True,
+        "SAVE_FIRMWARE": False,
         "SELECTED_APP_ASSETS": ["androidApp-google-universal-debug-*.apk"],
         "CHECK_APP_SNAPSHOTS": True,
         "APP_SNAPSHOT_VERSIONS_TO_KEEP": 1,
     }
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "3")
-
-    result = setup_config._setup_client_app(
-        config, _is_first_run=False, default_versions=3
+    mocker.patch(
+        "builtins.input",
+        side_effect=[
+            "y",  # Download client app releases
+            "n",  # Keep existing asset selection (no menu re-run)
+            "2",  # Client app versions to keep
+            "n",  # App prereleases
+            "y",  # App snapshots
+            "3",  # Snapshot builds to keep
+        ],
     )
 
+    result, save_client_apps, save_firmware = setup_config._setup_downloads(
+        config, is_partial_run=True, wants=lambda section: section == "app"
+    )
+
+    assert save_client_apps is True
+    assert save_firmware is False
+    assert result["CHECK_APP_SNAPSHOTS"] is True
     assert result["APP_SNAPSHOT_VERSIONS_TO_KEEP"] == 3
 
 
 @pytest.mark.configuration
 @pytest.mark.unit
 @pytest.mark.parametrize("existing_value", [None, 0, -2, "not-a-number"])
-def test_setup_client_app_normalizes_invalid_existing_snapshot_retention(
-    monkeypatch, existing_value
+def test_setup_downloads_invalid_existing_snapshot_retention_normalizes_to_floor(
+    mocker, existing_value
 ):
+    """Enter at the retention prompt keeps the normalized current value."""
     config = {
         "SAVE_CLIENT_APPS": True,
-        "SAVE_APKS": True,
+        "SAVE_FIRMWARE": False,
         "SELECTED_APP_ASSETS": ["androidApp-google-universal-debug-*.apk"],
         "CHECK_APP_SNAPSHOTS": True,
         "APP_SNAPSHOT_VERSIONS_TO_KEEP": existing_value,
     }
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+    mocker.patch(
+        "builtins.input",
+        side_effect=["y", "n", "2", "n", "y", ""],
+    )
 
-    result = setup_config._setup_client_app(
-        config, _is_first_run=False, default_versions=3
+    result, _save_client_apps, _save_firmware = setup_config._setup_downloads(
+        config, is_partial_run=True, wants=lambda section: section == "app"
     )
 
     assert result["APP_SNAPSHOT_VERSIONS_TO_KEEP"] == 1
@@ -375,20 +395,23 @@ def test_setup_client_app_normalizes_invalid_existing_snapshot_retention(
 @pytest.mark.configuration
 @pytest.mark.unit
 @pytest.mark.parametrize("entered_value", ["0", "-1", "not-a-number"])
-def test_setup_client_app_rejects_invalid_snapshot_retention_input(
-    monkeypatch, capsys, entered_value
+def test_setup_downloads_rejects_invalid_snapshot_retention_input(
+    mocker, capsys, entered_value
 ):
     config = {
         "SAVE_CLIENT_APPS": True,
-        "SAVE_APKS": True,
+        "SAVE_FIRMWARE": False,
         "SELECTED_APP_ASSETS": ["androidApp-google-universal-debug-*.apk"],
         "CHECK_APP_SNAPSHOTS": True,
         "APP_SNAPSHOT_VERSIONS_TO_KEEP": 4,
     }
-    monkeypatch.setattr("builtins.input", lambda _prompt="": entered_value)
+    mocker.patch(
+        "builtins.input",
+        side_effect=["y", "n", "2", "n", "y", entered_value],
+    )
 
-    result = setup_config._setup_client_app(
-        config, _is_first_run=False, default_versions=3
+    result, _save_client_apps, _save_firmware = setup_config._setup_downloads(
+        config, is_partial_run=True, wants=lambda section: section == "app"
     )
 
     assert result["APP_SNAPSHOT_VERSIONS_TO_KEEP"] == 4
@@ -397,23 +420,51 @@ def test_setup_client_app_rejects_invalid_snapshot_retention_input(
 
 @pytest.mark.configuration
 @pytest.mark.unit
-def test_setup_client_app_preserves_snapshot_retention_when_disabled(monkeypatch):
+def test_setup_downloads_skips_snapshot_retention_when_disabled(mocker):
     config = {
         "SAVE_CLIENT_APPS": True,
-        "SAVE_APKS": True,
+        "SAVE_FIRMWARE": False,
         "SELECTED_APP_ASSETS": ["androidApp-google-release.apk"],
         "CHECK_APP_SNAPSHOTS": False,
         "APP_SNAPSHOT_VERSIONS_TO_KEEP": 4,
     }
-    monkeypatch.setattr(
+    mock_input = mocker.patch(
         "builtins.input",
-        lambda _prompt="": (_ for _ in ()).throw(AssertionError("unexpected prompt")),
+        side_effect=[
+            "y",  # Download client app releases
+            "n",  # Keep existing asset selection (no menu re-run)
+            "2",  # Client app versions to keep
+            "n",  # App prereleases
+            "n",  # App snapshots declined; no retention prompt follows
+        ],
     )
+
+    result, _save_client_apps, _save_firmware = setup_config._setup_downloads(
+        config, is_partial_run=True, wants=lambda section: section == "app"
+    )
+
+    assert result["CHECK_APP_SNAPSHOTS"] is False
+    assert result["APP_SNAPSHOT_VERSIONS_TO_KEEP"] == 4
+    assert mock_input.call_count == 5
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+def test_setup_client_app_no_longer_prompts_snapshot_retention(mocker):
+    """Snapshot retention moved into _setup_downloads; normalization only here."""
+    config = {
+        "SAVE_CLIENT_APPS": True,
+        "SELECTED_APP_ASSETS": ["androidApp-google-universal-debug-*.apk"],
+        "CHECK_APP_SNAPSHOTS": True,
+        "APP_SNAPSHOT_VERSIONS_TO_KEEP": 4,
+    }
+    mock_input = mocker.patch("builtins.input", return_value="3")
 
     result = setup_config._setup_client_app(
         config, _is_first_run=False, default_versions=3
     )
 
+    mock_input.assert_not_called()
     assert result["APP_SNAPSHOT_VERSIONS_TO_KEEP"] == 4
 
 
@@ -424,7 +475,7 @@ def test_setup_downloads_desktop_snapshot_prompt(mocker):
     config = {}
 
     captured_prompts: list[str] = []
-    answers = iter(["d", "2", "n", "y"])
+    answers = iter(["d", "2", "n", "y", "2"])
 
     def _fake_input(prompt: str = "") -> str:
         captured_prompts.append(prompt)
@@ -444,6 +495,7 @@ def test_setup_downloads_desktop_snapshot_prompt(mocker):
     assert result_config["CHECK_APP_SNAPSHOTS"] is True
     assert save_firmware is False
     assert any("snapshot" in p.lower() for p in captured_prompts)
+    assert any("snapshot builds would you like to keep" in p for p in captured_prompts)
 
 
 @pytest.mark.configuration
