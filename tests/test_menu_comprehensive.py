@@ -170,7 +170,7 @@ class TestMenuFirmwareEdgeCases:
             mock_response.json.return_value = [
                 {
                     "assets": [
-                        {"name": "firmware.bin"},
+                        {"name": "firmware-rak4631-2.7.4.c1f4f79.zip"},
                         {"url": "http://example.com"},  # No name
                         {"name": None},  # Name is None
                         {"name": ""},  # Empty name
@@ -181,7 +181,7 @@ class TestMenuFirmwareEdgeCases:
 
             result = menu_firmware.fetch_firmware_assets()
 
-            assert result == ["firmware.bin"]
+            assert result == ["firmware-rak4631-2.7.4.c1f4f79.zip"]
 
     def test_select_assets_empty_selection(self):
         """
@@ -261,20 +261,20 @@ class TestMenuIntegration:
             mock_response.json.return_value = [
                 {
                     "assets": [
-                        {"name": "firmware-rak4631-2.5.0.bin"},
-                        {"name": "firmware-tbeam-2.5.0.bin"},
+                        {"name": "firmware-rak4631-2.5.0.zip"},
+                        {"name": "firmware-tbeam-2.5.0.zip"},
                     ]
                 }
             ]
             mock_req.return_value = mock_response
 
             # Setup mock user selection
-            mock_pick.return_value = [("firmware-rak4631-2.5.0.bin", 0)]
-            mock_extract.return_value = "firmware-rak4631.bin"
+            mock_pick.return_value = [("firmware-rak4631-2.5.0.zip", 0)]
+            mock_extract.return_value = "firmware-rak4631.zip"
 
             result = menu_firmware.run_menu()
 
-            assert result == {"selected_assets": ["firmware-rak4631.bin"]}
+            assert result == {"selected_assets": ["firmware-rak4631.zip"]}
 
     def test_client_app_menu_user_cancels(self):
         """Test client app menu when user cancels selection."""

@@ -22,8 +22,12 @@ import requests
 from fetchtastic.device_hardware import (
     FALLBACK_DEVICE_PATTERNS,
     DeviceHardwareManager,
+    board_token_from_pattern,
+    map_device_patterns_to_archives,
+    normalize_architecture,
+    resolve_board_architectures,
 )
-from fetchtastic.utils import get_user_agent
+from fetchtastic.utils import get_user_agent, matches_selected_patterns
 
 
 class TestDeviceHardwareManager:
@@ -870,3 +874,188 @@ class TestDeviceHardwareManagerExceptionHandlers:
             result = manager._fetch_from_api()
 
             assert result is None
+
+
+class TestDeviceArchitectures:
+    """Board→architecture mapping and selection-pattern expansion."""
+
+    @staticmethod
+    def _write_cache(cache_file, patterns, architectures=None):
+        """Write a device-hardware cache file with an optional architecture map."""
+        cache_data = {
+            "device_patterns": list(patterns),
+            "timestamp": time.time(),
+            "api_url": "https://api.meshtastic.org/resource/deviceHardware",
+        }
+        if architectures is not None:
+            cache_data["device_architectures"] = architectures
+        with open(cache_file, "w", encoding="utf-8") as handle:
+            json.dump(cache_data, handle)
+
+    def test_get_device_architectures_falls_back_offline(self):
+        """Without cache or API access, the fallback table serves common boards."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = DeviceHardwareManager(cache_dir=Path(temp_dir), enabled=False)
+
+            architectures = manager.get_device_architectures()
+
+            assert architectures["rak4631"] == ("nrf52840",)
+            assert architectures["tbeam"] == ("esp32",)
+            assert architectures["tracker-t1000-e"] == ("nrf52840",)
+            assert architectures["heltec"] == (
+                "esp32",
+                "esp32c3",
+                "esp32c6",
+                "esp32s3",
+                "nrf52840",
+            )
+
+    def test_get_device_architectures_cache_overrides_fallback(self):
+        """Cached API data wins over fallback entries; fallback fills the gaps."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_file = Path(temp_dir) / "device_hardware.json"
+            self._write_cache(cache_file, ["rak4631"], {"rak4631": ["esp32c3"]})
+            manager = DeviceHardwareManager(cache_dir=Path(temp_dir), enabled=False)
+
+            architectures = manager.get_device_architectures()
+
+            assert architectures["rak4631"] == ("esp32c3",)
+            assert architectures["tbeam"] == ("esp32",)
+
+    def test_get_device_architectures_legacy_cache_without_architectures(self):
+        """Cache files written before architecture tracking still work."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_file = Path(temp_dir) / "device_hardware.json"
+            self._write_cache(cache_file, ["rak4631"])
+            manager = DeviceHardwareManager(cache_dir=Path(temp_dir), enabled=False)
+
+            architectures = manager.get_device_architectures()
+
+            assert architectures["rak4631"] == ("nrf52840",)
+
+    def test_get_device_architectures_loads_once(self):
+        """The first architecture lookup satisfies later lookups without reloading."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = DeviceHardwareManager(cache_dir=Path(temp_dir), enabled=True)
+            attempts = {"count": 0}
+
+            def _failing_fetch(self):
+                attempts["count"] += 1
+                return None
+
+            with patch.object(DeviceHardwareManager, "_fetch_from_api", _failing_fetch):
+                first = manager.get_device_architectures()
+                second = manager.get_device_architectures()
+                manager.get_device_patterns()
+
+            assert attempts["count"] == 1
+            assert manager._device_patterns is not None
+            assert manager._device_architectures is not None
+            assert first == second
+            assert first["rak4631"] == ("nrf52840",)
+            assert first["tbeam"] == ("esp32",)
+
+    def test_fetch_from_api_collects_architectures(self):
+        """API responses record each target's architecture alongside its name."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = DeviceHardwareManager(cache_dir=Path(temp_dir))
+            payload = [
+                {
+                    "platformioTarget": "rak4631",
+                    "architecture": "nrf52840",
+                },
+                {
+                    "platformioTarget": "heltec-v3",
+                    "architecture": "esp32-s3",
+                },
+                {"platformioTarget": "mystery-board"},
+            ]
+            with patch("fetchtastic.device_hardware.requests.get") as mock_get:
+                mock_response = Mock()
+                mock_response.raise_for_status.return_value = None
+                mock_response.json.return_value = payload
+                mock_get.return_value = mock_response
+
+                patterns = manager._fetch_from_api()
+
+            assert patterns == {"rak4631", "heltec-v3", "mystery-board"}
+            assert manager._device_architectures == {
+                "rak4631": ("nrf52840",),
+                "heltec-v3": ("esp32s3",),
+            }
+
+    def test_normalize_architecture(self):
+        """Architecture names normalize to their release-archive spelling."""
+        assert normalize_architecture("esp32-s3") == "esp32s3"
+        assert normalize_architecture(" NRF52840 ") == "nrf52840"
+        assert normalize_architecture("rp_2040") == "rp2040"
+
+    def test_board_token_from_pattern(self):
+        """Board tokens survive bare, dash-suffixed, and setup-era shapes."""
+        assert board_token_from_pattern("rak4631") == "rak4631"
+        assert board_token_from_pattern("rak4631-") == "rak4631"
+        assert board_token_from_pattern("Firmware-Rak4631.ZIP") == "rak4631"
+        assert board_token_from_pattern("firmware-nrf52840.zip") == "nrf52840"
+        assert board_token_from_pattern("*.zip") is None
+        assert board_token_from_pattern("") is None
+
+    def test_resolve_board_architectures(self):
+        """Exact and -/_-bounded prefix/suffix matches resolve architectures."""
+        mapping = {
+            "rak4631": ("nrf52840",),
+            "tracker-t1000-e": ("nrf52840",),
+            "heltec-v3": ("esp32-s3",),
+            "heltec-v1": ("esp32",),
+        }
+        assert resolve_board_architectures("rak4631", mapping) == ("nrf52840",)
+        assert resolve_board_architectures("t1000-e", mapping) == ("nrf52840",)
+        assert resolve_board_architectures("heltec", mapping) == (
+            "esp32s3",
+            "esp32",
+        )
+        assert resolve_board_architectures("unknown-board", mapping) == ()
+
+    def test_map_device_patterns_keeps_originals_and_dedupes(self):
+        """Expansion appends dash-bounded archive tokens without dropping or duplicating."""
+        expanded = map_device_patterns_to_archives(
+            ["rak4631", "rak4631-"], {"rak4631": ("nrf52840",)}
+        )
+        assert expanded == ["rak4631", "firmware-nrf52840-", "rak4631-"]
+
+    def test_map_device_patterns_setup_era_zip_pattern(self):
+        """Patterns stored by older setups (with archive names) still expand."""
+        expanded = map_device_patterns_to_archives(
+            ["firmware-rak4631.zip"], {"rak4631": ("nrf52840",)}
+        )
+        assert expanded == ["firmware-rak4631.zip", "firmware-nrf52840-"]
+
+    def test_map_device_patterns_bounds_tokens_to_architecture(self):
+        """Appended tokens are dash-bounded so esp32 never expands into esp32s3."""
+        expanded = map_device_patterns_to_archives(["tbeam"], {"tbeam": ("esp32",)})
+        assert expanded == ["tbeam", "firmware-esp32-"]
+        assert (
+            matches_selected_patterns("firmware-esp32s3-2.7.26.54e0d8d.zip", expanded)
+            is False
+        )
+        assert (
+            matches_selected_patterns("firmware-esp32-2.7.26.54e0d8d.zip", expanded)
+            is True
+        )
+
+    def test_map_device_patterns_wildcards_and_non_device_untouched(self):
+        """Wildcard and non-board patterns are never expanded."""
+        patterns = ["*.zip", "device-", "littlefs-"]
+        expanded = map_device_patterns_to_archives(patterns, {"rak4631": ("nrf52840",)})
+        assert expanded == patterns
+
+    def test_map_device_patterns_skips_non_string_entries(self):
+        """Non-string entries from malformed selections are skipped, not fatal."""
+        expanded = map_device_patterns_to_archives(
+            ["rak4631", ["nested"], {"board": True}], {"rak4631": ("nrf52840",)}
+        )
+        assert "rak4631" in expanded
+        assert all(isinstance(value, str) for value in expanded)
+
+    def test_map_device_patterns_empty(self):
+        """Empty selections expand to empty lists."""
+        assert map_device_patterns_to_archives([], {"rak4631": ("nrf52840",)}) == []

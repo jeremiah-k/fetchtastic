@@ -14,16 +14,35 @@ from fetchtastic.utils import (
 )
 
 
+def _is_zip_release_asset(name: str) -> bool:
+    """
+    Return whether an asset name is a selectable ZIP archive.
+
+    The interactive firmware menu offers every ZIP archive the release
+    publishes, compared case-insensitively. Developers select source,
+    debug-ELF, and platformio dependency ZIPs alongside the firmware
+    archives, so only non-ZIP files are excluded: release manifests
+    ("firmware-<version>.json"), .msi packages, and desktop installers do
+    not match.
+    """
+    return name.lower().endswith(".zip")
+
+
 def fetch_firmware_assets() -> list[str]:
     """
-    Retrieve firmware asset filenames from the latest Meshtastic GitHub release.
+    Retrieve selectable ZIP asset filenames from the latest Meshtastic GitHub release.
 
-    Parses the releases returned by the Meshtastic GitHub API and returns the asset filenames
-    from the most recent release, sorted alphabetically. If the API response is not a non-empty
-    list or the JSON cannot be decoded, an empty list is returned.
+    Parses the releases returned by the Meshtastic GitHub API and returns the
+    ZIP archive filenames (compared case-insensitively) from the most recent
+    release, sorted alphabetically — firmware archives plus the source,
+    debug-ELF, and platformio dependency ZIPs developers select alongside
+    them. Non-ZIP files (release manifests, .msi packages, desktop
+    installers) are not offered for menu selection. If the API response is
+    not a non-empty list or the JSON cannot be decoded, an empty list is
+    returned.
 
     Returns:
-        list[str]: Sorted asset filenames from the latest release; empty list if no release data is available.
+        list[str]: Sorted ZIP filenames from the latest release; empty list if no release data is available.
     """
     try:
         response = make_github_api_request(MESHTASTIC_FIRMWARE_RELEASES_URL)
@@ -46,12 +65,15 @@ def fetch_firmware_assets() -> list[str]:
     if not isinstance(assets, list):
         logger.warning("Invalid assets data from GitHub API.")
         return []
-    # Sorted alphabetically, tolerate missing names
+    # Sorted alphabetically, tolerate missing names; the menu offers every
+    # ZIP archive on the release, not manifests or other non-zip files.
     asset_names = sorted(
         [
             (asset.get("name") or "")
             for asset in assets
-            if isinstance(asset, dict) and (asset.get("name") or "")
+            if isinstance(asset, dict)
+            and (asset.get("name") or "")
+            and _is_zip_release_asset(asset["name"])
         ]
     )
 
@@ -63,7 +85,9 @@ def select_assets(assets: list[str]) -> dict[str, list[str]] | None:
     Show an interactive multiselect of firmware filenames and return the selected base-name patterns.
 
     Parameters:
-        assets (list[str]): Firmware asset filenames (typically from the GitHub releases API).
+        assets (list[str]): Firmware asset filenames, offered for selection as
+            given; the menu-scoped ZIP-only filtering happens in
+            fetch_firmware_assets.
 
     Returns:
         dict[str, list[str]]: Dictionary {"selected_assets": [base_pattern, ...]} containing base-name patterns for the chosen files.

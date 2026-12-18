@@ -2127,6 +2127,346 @@ class TestFirmwareReleaseDownloader:
         assert downloader.is_release_complete(release) is True
         verify_mock.assert_called_once_with(str(asset_path))
 
+    # Legacy board-token → architecture-zip expansion for stable releases.
+    RELEASE_TAG = "v2.7.26.54e0d8d"
+
+    @pytest.fixture
+    def arch_config(self, mock_config):
+        """Config selecting a legacy board token for stable firmware assets."""
+        config = dict(mock_config)
+        config["SELECTED_FIRMWARE_ASSETS"] = ["rak4631"]
+        return config
+
+    @pytest.fixture
+    def arch_downloader(self, arch_config, mock_cache_manager):
+        """Downloader with a deterministic board→architecture map."""
+        dl = FirmwareReleaseDownloader(arch_config, mock_cache_manager)
+        dl.device_manager = Mock()
+        dl.device_manager.get_device_architectures.return_value = {
+            "rak4631": ("nrf52840",),
+        }
+        return dl
+
+    @staticmethod
+    def _release_with_assets(*asset_names):
+        """Build a release whose assets carry the given names."""
+        release = Release(tag_name="v2.7.26.54e0d8d", prerelease=False)
+        for name in asset_names:
+            release.assets.append(
+                Asset(
+                    name=name,
+                    download_url=f"https://example.com/{name}",
+                    size=100,
+                )
+            )
+        return release
+
+    def test_should_download_maps_legacy_board_token_to_arch_zip(self, arch_downloader):
+        """A legacy board token selects the architecture archive carrying it."""
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-nrf52840-2.7.26.54e0d8d.zip"
+            )
+            is True
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-esp32s3-2.7.26.54e0d8d.zip"
+            )
+            is False
+        )
+        # Non-architecture artifacts are not pulled in by the expansion.
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "debug-elfs-nrf52840-2.7.26.54e0d8d.zip"
+            )
+            is False
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "meshtasticd-2.7.26.29100.local54e0d8d-src.zip"
+            )
+            is False
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-2.7.26.54e0d8d.json"
+            )
+            is False
+        )
+
+    def test_should_download_applies_excludes_after_expansion(self, arch_downloader):
+        """Exclude patterns still win over mapped expansion tokens."""
+        arch_downloader.config["EXCLUDE_PATTERNS"] = ["*nrf52840*"]
+
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-nrf52840-2.7.26.54e0d8d.zip"
+            )
+            is False
+        )
+
+    def test_expansion_fails_open_without_mapping(self, arch_downloader):
+        """A broken mapping never breaks downloads; expansion is skipped."""
+        arch_downloader.device_manager.get_device_architectures.side_effect = (
+            RuntimeError("mapping unavailable")
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-nrf52840-2.7.26.54e0d8d.zip"
+            )
+            is False
+        )
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = ["firmware-esp32s3"]
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-esp32s3-2.7.26.54e0d8d.zip"
+            )
+            is True
+        )
+
+    def test_expanded_arch_token_does_not_cross_architecture_boundary(
+        self, arch_downloader
+    ):
+        """An esp32-only board selection never selects esp32s3 archives."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = ["tbeam"]
+        arch_downloader.device_manager.get_device_architectures.return_value = {
+            "tbeam": ("esp32",),
+        }
+
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-esp32-2.7.26.54e0d8d.zip"
+            )
+            is True
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-esp32s3-2.7.26.54e0d8d.zip"
+            )
+            is False
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-esp32-2.7.26.54e0d8d-ota.zip"
+            )
+            is True
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-nrf52840-2.7.26.54e0d8d.zip"
+            )
+            is False
+        )
+
+    def test_is_release_complete_rejects_only_wrong_architecture(
+        self, arch_downloader, tmp_path, mocker
+    ):
+        """A disk holding only a similar-named archive is not complete for the board."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = ["tbeam"]
+        arch_downloader.device_manager.get_device_architectures.return_value = {
+            "tbeam": ("esp32",),
+        }
+        arch_downloader.download_dir = str(tmp_path)
+        arch_downloader.config["ADD_CHANNEL_SUFFIXES_TO_DIRECTORIES"] = False
+
+        release = Release(tag_name=self.RELEASE_TAG, prerelease=False)
+        version_dir = tmp_path / "firmware" / self.RELEASE_TAG
+        version_dir.mkdir(parents=True)
+        asset_path = version_dir / "firmware-esp32s3-2.7.26.54e0d8d.zip"
+        with zipfile.ZipFile(asset_path, "w") as zf:
+            zf.writestr("content.txt", "ok")
+        release.assets.append(
+            Asset(
+                name=asset_path.name,
+                download_url="https://example.com/fw.zip",
+                size=asset_path.stat().st_size,
+            )
+        )
+
+        mocker.patch("fetchtastic.download.firmware.load_file_hash", return_value=None)
+        mocker.patch.object(arch_downloader, "verify", return_value=True)
+
+        assert arch_downloader.is_release_complete(release) is False
+
+    def test_describe_unmatched_flags_wrong_architecture_only_release(
+        self, arch_downloader
+    ):
+        """A board selection against a release of another architecture is unmatched."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = ["tbeam"]
+        arch_downloader.device_manager.get_device_architectures.return_value = {
+            "tbeam": ("esp32",),
+        }
+        release = self._release_with_assets(
+            "firmware-esp32s3-2.7.26.54e0d8d.zip",
+        )
+
+        report = arch_downloader.describe_unmatched_firmware_selection(release)
+
+        assert report is not None
+        assert "'tbeam'" in report
+        assert "architecture esp32" in report
+
+    def test_is_release_complete_with_mapped_arch_zip(
+        self, arch_downloader, tmp_path, mocker
+    ):
+        """Completeness uses the mapped archive for legacy board selections."""
+        arch_downloader.download_dir = str(tmp_path)
+        arch_downloader.config["ADD_CHANNEL_SUFFIXES_TO_DIRECTORIES"] = False
+
+        release = Release(tag_name=self.RELEASE_TAG, prerelease=False)
+        version_dir = tmp_path / "firmware" / self.RELEASE_TAG
+        version_dir.mkdir(parents=True)
+        asset_path = version_dir / "firmware-nrf52840-2.7.26.54e0d8d.zip"
+        with zipfile.ZipFile(asset_path, "w") as zf:
+            zf.writestr("content.txt", "ok")
+        release.assets.append(
+            Asset(
+                name=asset_path.name,
+                download_url="https://example.com/fw.zip",
+                size=asset_path.stat().st_size,
+            )
+        )
+
+        mocker.patch("fetchtastic.download.firmware.load_file_hash", return_value=None)
+        mocker.patch.object(arch_downloader, "verify", return_value=True)
+
+        assert arch_downloader.is_release_complete(release) is True
+
+    def test_is_release_complete_without_mapping_stays_incomplete(
+        self, arch_downloader, tmp_path, mocker
+    ):
+        """Without the mapping, a legacy token matches nothing and stays False."""
+        arch_downloader.download_dir = str(tmp_path)
+        arch_downloader.config["ADD_CHANNEL_SUFFIXES_TO_DIRECTORIES"] = False
+        arch_downloader.device_manager.get_device_architectures.side_effect = (
+            RuntimeError("mapping unavailable")
+        )
+
+        release = Release(tag_name=self.RELEASE_TAG, prerelease=False)
+        version_dir = tmp_path / "firmware" / self.RELEASE_TAG
+        version_dir.mkdir(parents=True)
+        asset_path = version_dir / "firmware-nrf52840-2.7.26.54e0d8d.zip"
+        with zipfile.ZipFile(asset_path, "w") as zf:
+            zf.writestr("content.txt", "ok")
+        release.assets.append(
+            Asset(
+                name=asset_path.name,
+                download_url="https://example.com/fw.zip",
+                size=asset_path.stat().st_size,
+            )
+        )
+
+        assert arch_downloader.is_release_complete(release) is False
+
+    def test_describe_unmatched_returns_none_when_mapped(self, arch_downloader):
+        """A mapped token that matches its architecture archive reports nothing."""
+        release = self._release_with_assets(
+            "firmware-nrf52840-2.7.26.54e0d8d.zip",
+            "firmware-esp32s3-2.7.26.54e0d8d.zip",
+        )
+        assert arch_downloader.describe_unmatched_firmware_selection(release) is None
+
+    def test_describe_unmatched_reports_absent_arch_archive(self, arch_downloader):
+        """A mapped token without its archive is reported with the release's archives."""
+        release = self._release_with_assets(
+            "firmware-esp32s3-2.7.26.54e0d8d.zip",
+        )
+
+        report = arch_downloader.describe_unmatched_firmware_selection(release)
+
+        assert report is not None
+        assert "'rak4631'" in report
+        assert "nrf52840" in report
+        assert "firmware-esp32s3" in report
+
+    def test_describe_unmatched_reports_unknown_board(self, arch_downloader):
+        """Boards absent from the mapping are named as such."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = ["tdeck2"]
+        release = self._release_with_assets(
+            "firmware-esp32s3-2.7.26.54e0d8d.zip",
+        )
+
+        report = arch_downloader.describe_unmatched_firmware_selection(release)
+
+        assert report is not None
+        assert "'tdeck2'" in report
+        assert "no known board→architecture mapping" in report
+
+    def test_describe_unmatched_reports_mapped_arch_without_archive(
+        self, arch_downloader
+    ):
+        """A known board whose architecture ships no archive is reported."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = ["nrf54l15"]
+        arch_downloader.device_manager.get_device_architectures.return_value = {
+            "nrf54l15": ("nrf54l15",),
+        }
+        release = self._release_with_assets(
+            "firmware-esp32s3-2.7.26.54e0d8d.zip",
+        )
+
+        report = arch_downloader.describe_unmatched_firmware_selection(release)
+
+        assert report is not None
+        assert "architecture nrf54l15" in report
+        assert "firmware-esp32s3" in report
+
+    def test_describe_unmatched_none_without_patterns(self, arch_downloader):
+        """No selected patterns means nothing to report."""
+        arch_downloader.config["SELECTED_PATTERNS"] = []
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = []
+        arch_downloader.config["SELECTED_PRERELEASE_ASSETS"] = []
+        arch_downloader.config["SELECTED_APK_ASSETS"] = []
+        release = self._release_with_assets(
+            "firmware-esp32s3-2.7.26.54e0d8d.zip",
+        )
+        assert arch_downloader.describe_unmatched_firmware_selection(release) is None
+
+    def test_describe_unmatched_reports_pattern_from_selected_patterns_fallback(
+        self, arch_downloader
+    ):
+        """A pattern sourced from SELECTED_PATTERNS gets the same warning."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = []
+        arch_downloader.config["SELECTED_PATTERNS"] = ["tbeam"]
+        arch_downloader.device_manager.get_device_architectures.return_value = {
+            "tbeam": ("esp32",),
+        }
+        release = self._release_with_assets(
+            "firmware-nrf52840-2.7.26.54e0d8d.zip",
+        )
+
+        report = arch_downloader.describe_unmatched_firmware_selection(release)
+
+        assert report is not None
+        assert "'tbeam'" in report
+        assert "architecture esp32" in report
+
+    def test_describe_unmatched_none_when_fallback_sourced_pattern_matches(
+        self, arch_downloader
+    ):
+        """A matched pattern sourced from SELECTED_PATTERNS reports nothing."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = []
+        arch_downloader.config["SELECTED_PATTERNS"] = ["firmware-esp32s3"]
+        release = self._release_with_assets(
+            "firmware-esp32s3-2.7.26.54e0d8d.zip",
+        )
+        assert arch_downloader.describe_unmatched_firmware_selection(release) is None
+
+    def test_get_published_architecture_archives(self, arch_downloader):
+        """Only firmware-<arch>-*.zip assets count as architecture archives."""
+        release = self._release_with_assets(
+            "firmware-nrf52840-2.7.26.54e0d8d.zip",
+            "firmware-esp32s3-2.7.26.54e0d8d.zip",
+            "firmware-nrf52840-other.zip",
+            "debug-elfs-nrf52840-2.7.26.54e0d8d.zip",
+            "meshtasticd-2.7.26.29100.local54e0d8d-src.zip",
+            "firmware-2.7.26.54e0d8d.json",
+        )
+        assert arch_downloader.get_published_architecture_archives(release) == [
+            "firmware-nrf52840",
+            "firmware-esp32s3",
+        ]
+
     def test_extract_firmware_missing_zip(self, downloader):
         """Missing ZIP files should return a validation error result."""
         release = Release(tag_name="v1.0.0", prerelease=False)
