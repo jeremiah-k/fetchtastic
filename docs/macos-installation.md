@@ -56,11 +56,14 @@ pipx upgrade fetchtastic
 ## Migrating to uv
 
 Configuration and downloads are stored outside the package environment. Keep
-those directories when switching installers. Remove the package using the
-manager that installed it (`pipx uninstall fetchtastic`, or the existing
-environment's `python -m pip uninstall fetchtastic`), then install with uv as
-above. Refresh scheduled commands and shortcuts with `fetchtastic setup` so they
-use the uv executable path. Do not remove your configuration or downloads.
+those directories when switching installers.
+
+1. Remove the package using the manager that installed it
+   (`pipx uninstall fetchtastic`, or the existing environment's
+   `python -m pip uninstall fetchtastic`), then install with uv as above.
+2. Refresh scheduled commands and shortcuts with `fetchtastic setup` so they
+   use the uv executable path.
+3. Do not remove your configuration or downloads.
 
 ## Scheduling (Optional)
 
