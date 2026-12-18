@@ -3636,7 +3636,10 @@ def test_setup_downloads_full_flow_firmware_section_contiguous(mocker):
             return "n"
         if "snapshot debug builds" in lowered:
             events.append(("event", "app-snapshot"))
-            return "n"
+            return "y"
+        if "snapshot builds would you like to keep" in lowered:
+            events.append(("event", "app-snapshot-retention"))
+            return "3"
         return "n"
 
     def mock_app_menu():
@@ -3663,12 +3666,29 @@ def test_setup_downloads_full_flow_firmware_section_contiguous(mocker):
         app_menu_idx < fw_menu_idx
     ), f"app-menu must precede firmware-menu; got: {labels}"
 
-    # All app-specific prompts must occur before firmware-menu.
-    for app_event in ("app-retention", "app-prerelease", "app-snapshot"):
+    # All app-specific prompts must occur before firmware-menu, including the
+    # snapshot retention prompt (it belongs to the client-app section, not
+    # between the firmware menu and the firmware section header).
+    for app_event in (
+        "app-retention",
+        "app-prerelease",
+        "app-snapshot",
+        "app-snapshot-retention",
+    ):
         idx = labels.index(app_event)
         assert (
             idx < fw_menu_idx
         ), f"{app_event} must precede firmware-menu; got: {labels}"
+
+    app_event_order = [
+        label for label in labels if label.startswith("app-") and label != "app-menu"
+    ]
+    assert app_event_order == [
+        "app-retention",
+        "app-prerelease",
+        "app-snapshot",
+        "app-snapshot-retention",
+    ], f"client-app prompts must read in section order; got: {app_event_order}"
 
     # No app-specific event after firmware-menu.
     app_events_after_fw = [

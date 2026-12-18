@@ -1066,6 +1066,34 @@ def _setup_downloads(
     # --- Client App Compatibility Normalization ---
     normalize_client_app_config(config)
 
+    # --- Client App Snapshot Retention ---
+    # Asked here, still inside the client-app section, so the prompt never
+    # lands between the firmware asset-selection menu and the firmware
+    # section header in run_setup. Normalization has already applied the
+    # keep-count floor, so a stored invalid value displays its clamped
+    # current value, matching the previous _setup_client_app placement.
+    if (
+        save_client_apps
+        and app_section_requested
+        and _coerce_bool(config.get("CHECK_APP_SNAPSHOTS", DEFAULT_CHECK_APP_SNAPSHOTS))
+    ):
+        current_keep = int(
+            config.get(
+                "APP_SNAPSHOT_VERSIONS_TO_KEEP",
+                DEFAULT_APP_SNAPSHOT_VERSIONS_TO_KEEP,
+            )
+        )
+        snapshot_keep_input = _safe_input(
+            f"How many client app snapshot builds would you like to keep? "
+            f"(current: {current_keep}): ",
+            default=str(current_keep),
+        ).strip()
+        parsed_keep = _parse_non_negative_int(snapshot_keep_input)
+        if parsed_keep is not None and parsed_keep >= 1:
+            config["APP_SNAPSHOT_VERSIONS_TO_KEEP"] = parsed_keep
+        else:
+            print("Invalid value — keeping current value. Minimum is 1.")
+
     # Firmware asset-selection menu — runs after the client-app section so
     # the full setup flow has a contiguous firmware section: once the firmware
     # asset menu starts, no client-app prompt appears before _setup_firmware.
@@ -1132,28 +1160,10 @@ def _setup_downloads(
 def _setup_client_app(
     config: Dict[str, Any], _is_first_run: bool, default_versions: int
 ) -> Dict[str, Any]:
-    """Normalize client-app retention and configure snapshot retention when enabled."""
+    """Populate client-app retention defaults and normalize client-app config."""
     if "APP_VERSIONS_TO_KEEP" not in config:
         config["APP_VERSIONS_TO_KEEP"] = default_versions
     normalize_client_app_config(config)
-
-    if _coerce_bool(config.get("CHECK_APP_SNAPSHOTS", DEFAULT_CHECK_APP_SNAPSHOTS)):
-        current_keep = int(
-            config.get(
-                "APP_SNAPSHOT_VERSIONS_TO_KEEP",
-                DEFAULT_APP_SNAPSHOT_VERSIONS_TO_KEEP,
-            )
-        )
-        snapshot_keep_input = _safe_input(
-            f"How many client app snapshot builds would you like to keep? "
-            f"(current: {current_keep}): ",
-            default=str(current_keep),
-        ).strip()
-        parsed_keep = _parse_non_negative_int(snapshot_keep_input)
-        if parsed_keep is not None and parsed_keep >= 1:
-            config["APP_SNAPSHOT_VERSIONS_TO_KEEP"] = parsed_keep
-        else:
-            print("Invalid value — keeping current value. Minimum is 1.")
 
     return config
 
