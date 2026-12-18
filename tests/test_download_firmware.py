@@ -2225,6 +2225,88 @@ class TestFirmwareReleaseDownloader:
             is True
         )
 
+    def test_expanded_arch_token_does_not_cross_architecture_boundary(
+        self, arch_downloader
+    ):
+        """An esp32-only board selection never selects esp32s3 archives."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = ["tbeam"]
+        arch_downloader.device_manager.get_device_architectures.return_value = {
+            "tbeam": ("esp32",),
+        }
+
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-esp32-2.7.26.54e0d8d.zip"
+            )
+            is True
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-esp32s3-2.7.26.54e0d8d.zip"
+            )
+            is False
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-esp32-2.7.26.54e0d8d-ota.zip"
+            )
+            is True
+        )
+        assert (
+            arch_downloader.should_download_release(
+                self.RELEASE_TAG, "firmware-nrf52840-2.7.26.54e0d8d.zip"
+            )
+            is False
+        )
+
+    def test_is_release_complete_rejects_only_wrong_architecture(
+        self, arch_downloader, tmp_path, mocker
+    ):
+        """A disk holding only a similar-named archive is not complete for the board."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = ["tbeam"]
+        arch_downloader.device_manager.get_device_architectures.return_value = {
+            "tbeam": ("esp32",),
+        }
+        arch_downloader.download_dir = str(tmp_path)
+        arch_downloader.config["ADD_CHANNEL_SUFFIXES_TO_DIRECTORIES"] = False
+
+        release = Release(tag_name=self.RELEASE_TAG, prerelease=False)
+        version_dir = tmp_path / "firmware" / self.RELEASE_TAG
+        version_dir.mkdir(parents=True)
+        asset_path = version_dir / "firmware-esp32s3-2.7.26.54e0d8d.zip"
+        with zipfile.ZipFile(asset_path, "w") as zf:
+            zf.writestr("content.txt", "ok")
+        release.assets.append(
+            Asset(
+                name=asset_path.name,
+                download_url="https://example.com/fw.zip",
+                size=asset_path.stat().st_size,
+            )
+        )
+
+        mocker.patch("fetchtastic.download.firmware.load_file_hash", return_value=None)
+        mocker.patch.object(arch_downloader, "verify", return_value=True)
+
+        assert arch_downloader.is_release_complete(release) is False
+
+    def test_describe_unmatched_flags_wrong_architecture_only_release(
+        self, arch_downloader
+    ):
+        """A board selection against a release of another architecture is unmatched."""
+        arch_downloader.config["SELECTED_FIRMWARE_ASSETS"] = ["tbeam"]
+        arch_downloader.device_manager.get_device_architectures.return_value = {
+            "tbeam": ("esp32",),
+        }
+        release = self._release_with_assets(
+            "firmware-esp32s3-2.7.26.54e0d8d.zip",
+        )
+
+        report = arch_downloader.describe_unmatched_firmware_selection(release)
+
+        assert report is not None
+        assert "'tbeam'" in report
+        assert "architecture esp32" in report
+
     def test_is_release_complete_with_mapped_arch_zip(
         self, arch_downloader, tmp_path, mocker
     ):

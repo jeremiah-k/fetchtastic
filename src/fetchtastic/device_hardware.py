@@ -89,7 +89,8 @@ FALLBACK_DEVICE_ARCHITECTURES: Dict[str, Tuple[str, ...]] = {
 
 # Stable firmware releases publish one ZIP per architecture named
 # "firmware-<architecture>-<version>.zip"; this prefix identifies the
-# architecture-archive token added when a board pattern is expanded.
+# architecture-archive token ("firmware-<architecture>-", dash-bounded)
+# added when a board pattern is expanded.
 ARCHIVE_ZIP_PATTERN_PREFIX = "firmware-"
 
 _BOARD_TOKEN_RX = re.compile(r"[*?]")
@@ -215,8 +216,9 @@ def map_device_patterns_to_archives(
     Stable firmware releases publish one archive per architecture
     ("firmware-nrf52840-<version>.zip"), so board-level selections such as
     "rak4631" would otherwise match zero release assets. Each pattern is
-    kept verbatim and, when it names a board, the "firmware-<architecture>"
-    token for every architecture that board ships on is appended.
+    kept verbatim and, when it names a board, the "firmware-<architecture>-"
+    token (dash-bounded to the exact architecture) for every architecture
+    that board ships on is appended.
 
     Parameters:
         selected_patterns (Iterable[str]): Raw selection patterns. Non-string
@@ -246,7 +248,11 @@ def map_device_patterns_to_archives(
         if token is None:
             continue
         for architecture in resolve_board_architectures(token, device_architectures):
-            _add(f"{ARCHIVE_ZIP_PATTERN_PREFIX}{architecture}")
+            # The trailing dash bounds the appended token to the exact
+            # architecture: plain substring matching would otherwise let an
+            # "firmware-esp32" selection also match "firmware-esp32s3-…"
+            # archives.
+            _add(f"{ARCHIVE_ZIP_PATTERN_PREFIX}{architecture}-")
     return expanded
 
 

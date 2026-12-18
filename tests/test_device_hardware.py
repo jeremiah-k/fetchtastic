@@ -27,7 +27,7 @@ from fetchtastic.device_hardware import (
     normalize_architecture,
     resolve_board_architectures,
 )
-from fetchtastic.utils import get_user_agent
+from fetchtastic.utils import get_user_agent, matches_selected_patterns
 
 
 class TestDeviceHardwareManager:
@@ -1016,18 +1016,31 @@ class TestDeviceArchitectures:
         assert resolve_board_architectures("unknown-board", mapping) == ()
 
     def test_map_device_patterns_keeps_originals_and_dedupes(self):
-        """Expansion appends archive tokens without dropping or duplicating."""
+        """Expansion appends dash-bounded archive tokens without dropping or duplicating."""
         expanded = map_device_patterns_to_archives(
             ["rak4631", "rak4631-"], {"rak4631": ("nrf52840",)}
         )
-        assert expanded == ["rak4631", "firmware-nrf52840", "rak4631-"]
+        assert expanded == ["rak4631", "firmware-nrf52840-", "rak4631-"]
 
     def test_map_device_patterns_setup_era_zip_pattern(self):
         """Patterns stored by older setups (with archive names) still expand."""
         expanded = map_device_patterns_to_archives(
             ["firmware-rak4631.zip"], {"rak4631": ("nrf52840",)}
         )
-        assert expanded == ["firmware-rak4631.zip", "firmware-nrf52840"]
+        assert expanded == ["firmware-rak4631.zip", "firmware-nrf52840-"]
+
+    def test_map_device_patterns_bounds_tokens_to_architecture(self):
+        """Appended tokens are dash-bounded so esp32 never expands into esp32s3."""
+        expanded = map_device_patterns_to_archives(["tbeam"], {"tbeam": ("esp32",)})
+        assert expanded == ["tbeam", "firmware-esp32-"]
+        assert (
+            matches_selected_patterns("firmware-esp32s3-2.7.26.54e0d8d.zip", expanded)
+            is False
+        )
+        assert (
+            matches_selected_patterns("firmware-esp32-2.7.26.54e0d8d.zip", expanded)
+            is True
+        )
 
     def test_map_device_patterns_wildcards_and_non_device_untouched(self):
         """Wildcard and non-board patterns are never expanded."""
