@@ -36,10 +36,43 @@ def test_fetch_firmware_assets(mocker, mock_firmware_assets):
 
     assets = menu_firmware.fetch_firmware_assets()
 
-    assert len(assets) == 4  # All files are kept, unlike the apk menu
+    assert len(assets) == 3
     assert "firmware-rak4631-2.7.4.c1f4f79.zip" in assets
     assert "firmware-tbeam-2.7.4.c1f4f79.zip" in assets
-    assert "some-other-file.txt" in assets
+    assert "some-other-file.txt" not in assets
+
+
+def test_fetch_firmware_assets_lists_only_firmware_zips(mocker):
+    """The menu offers firmware-*.zip archives only; manifests and tooling are excluded."""
+    mock_response = mocker.MagicMock()
+    mock_response.json.return_value = [
+        {
+            "assets": [
+                {"name": "firmware-esp32s3-2.7.26.54e0d8d.zip"},
+                {"name": "firmware-rak4631-2.7.4.c1f4f79.zip"},
+                {"name": "FIRMWARE-ESP32-2.7.26.54E0D8D-OTA.ZIP"},
+                {"name": "firmware-2.7.26.54e0d8d.json"},
+                {"name": "firmware-2.7.26.54e0d8d.msi"},
+                {"name": "debug-elfs-nrf52840-2.7.26.54e0d8d.zip"},
+                {"name": "meshtasticd_2.7.26.29100.local54e0d8d_amd64.deb"},
+                {"name": "meshtasticd-2.7.26.29100.local54e0d8d-src.zip"},
+                {"name": "platformio-deps-2.7.26.zip"},
+                {"name": "littlefs-2.7.26.zip"},
+                {"name": "some-other-file.txt"},
+            ]
+        }
+    ]
+    mocker.patch(
+        "fetchtastic.menu_firmware.make_github_api_request", return_value=mock_response
+    )
+
+    assets = menu_firmware.fetch_firmware_assets()
+
+    assert assets == [
+        "FIRMWARE-ESP32-2.7.26.54E0D8D-OTA.ZIP",
+        "firmware-esp32s3-2.7.26.54e0d8d.zip",
+        "firmware-rak4631-2.7.4.c1f4f79.zip",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -164,7 +197,7 @@ def test_fetch_firmware_assets_debug_logging(mocker, mock_firmware_assets):
 
     # Should log debug message about fetched releases
     mock_logger.debug.assert_called_with("Fetched 1 firmware releases from GitHub API")
-    assert len(assets) == 4
+    assert len(assets) == 3
 
 
 def test_fetch_firmware_assets_debug_logging_no_list_response(mocker):
