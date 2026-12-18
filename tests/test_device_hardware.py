@@ -933,6 +933,28 @@ class TestDeviceArchitectures:
 
             assert architectures["rak4631"] == ("nrf52840",)
 
+    def test_get_device_architectures_loads_once(self):
+        """The first architecture lookup satisfies later lookups without reloading."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = DeviceHardwareManager(cache_dir=Path(temp_dir), enabled=True)
+            attempts = {"count": 0}
+
+            def _failing_fetch(self):
+                attempts["count"] += 1
+                return None
+
+            with patch.object(DeviceHardwareManager, "_fetch_from_api", _failing_fetch):
+                first = manager.get_device_architectures()
+                second = manager.get_device_architectures()
+                manager.get_device_patterns()
+
+            assert attempts["count"] == 1
+            assert manager._device_patterns is not None
+            assert manager._device_architectures is not None
+            assert first == second
+            assert first["rak4631"] == ("nrf52840",)
+            assert first["tbeam"] == ("esp32",)
+
     def test_fetch_from_api_collects_architectures(self):
         """API responses record each target's architecture alongside its name."""
         with tempfile.TemporaryDirectory() as temp_dir:

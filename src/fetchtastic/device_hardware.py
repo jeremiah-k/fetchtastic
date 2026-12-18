@@ -317,13 +317,15 @@ class DeviceHardwareManager:
         Combines the offline fallback mapping with the loaded API/cache data
         (loaded entries win), so common legacy board tokens still resolve
         when the API and cache are unavailable. Values list every
-        architecture the target ships on.
+        architecture the target ships on. The first load is retained, so
+        later lookups are served from memory instead of re-requesting the
+        API for every asset.
 
         Returns:
             Dict[str, Tuple[str, ...]]: Board target → normalized architecture names.
         """
         if self._device_patterns is None or self._device_architectures is None:
-            self._load_device_patterns()
+            self._device_patterns = self._load_device_patterns()
         merged = {
             target: archs for target, archs in FALLBACK_DEVICE_ARCHITECTURES.items()
         }
