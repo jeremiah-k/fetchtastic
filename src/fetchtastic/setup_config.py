@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime
+from enum import Enum
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
 
@@ -165,54 +166,84 @@ def cron_command_required(func: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
-# Convenience decorator for check functions that should return False when crontab unavailable
-def cron_check_command_required(func: Callable[..., Any]) -> Callable[..., Any]:
+class CrontabSetupState(Enum):
     """
-    Decorator for check-style functions that ensures the system 'crontab' command is available before running them.
+    Outcome of the single crontab snapshot taken for the setup prompts.
 
-    When the 'crontab' command is not found, the wrapped function is skipped and `False` is returned; otherwise the wrapped function is invoked with an extra keyword argument `crontab_path` containing the resolved path to the 'crontab' executable.
+    NO_COMMAND marks an unavailable `crontab` executable, UNREADABLE a failed
+    listing read, EMPTY a table without entries, OTHER_ENTRIES unrelated cron
+    content, FETCHTASTIC an existing Fetchtastic schedule, and
+    FETCHTASTIC_REBOOT_ONLY a table whose only Fetchtastic entry is an
+    `@reboot` boot job.
+    """
+
+    NO_COMMAND = "no_command"
+    UNREADABLE = "unreadable"
+    EMPTY = "empty"
+    OTHER_ENTRIES = "other_entries"
+    FETCHTASTIC = "fetchtastic"
+    FETCHTASTIC_REBOOT_ONLY = "fetchtastic_reboot_only"
+
+
+def _classify_crontab_entries(entries: str) -> CrontabSetupState:
+    """
+    Classify readable crontab text for the setup prompts.
+
+    A non-`@reboot` line containing "# fetchtastic" or "fetchtastic download"
+    marks an existing Fetchtastic schedule and wins over unrelated entries.
+    A Fetchtastic `@reboot` entry without a scheduled Fetchtastic line is
+    FETCHTASTIC_REBOOT_ONLY so a declined startup prompt can still remove the
+    boot entry. Any other entry is unrelated cron content; no lines at all is
+    an empty table.
 
     Parameters:
-        func (callable): The check function to wrap. The wrapped function should accept a `crontab_path` keyword argument.
+        entries (str): Crontab listing returned by `_read_crontab_entries`.
 
     Returns:
-        callable: A wrapped function that returns `False` if crontab is unavailable, or forwards to `func` with `crontab_path` when available.
+        CrontabSetupState: FETCHTASTIC, OTHER_ENTRIES, FETCHTASTIC_REBOOT_ONLY,
+        or EMPTY.
     """
+    lines = [line for line in entries.splitlines() if line.strip()]
+    if any(
+        ("# fetchtastic" in line or "fetchtastic download" in line)
+        and not line.strip().startswith("@reboot")
+        for line in lines
+    ):
+        return CrontabSetupState.FETCHTASTIC
+    if lines:
+        if any(
+            ("# fetchtastic" in line or "fetchtastic download" in line)
+            and line.strip().startswith("@reboot")
+            for line in lines
+        ):
+            return CrontabSetupState.FETCHTASTIC_REBOOT_ONLY
+        return CrontabSetupState.OTHER_ENTRIES
+    return CrontabSetupState.EMPTY
 
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        """
-        Ensure the system 'crontab' command is available and inject its resolved path into the wrapped call.
 
-        If the 'crontab' executable is not found, logs a warning and returns False. If found, adds or overwrites the keyword argument `crontab_path` with the resolved executable path (falls back to the literal string "crontab" if resolution returns a non-string) before invoking the wrapped function.
+def _inspect_crontab_for_setup() -> CrontabSetupState:
+    """
+    Take the single crontab snapshot consumed by the setup prompts.
 
-        Parameters:
-            args: Positional arguments forwarded to the wrapped function.
-            kwargs: Keyword arguments forwarded to the wrapped function; the `crontab_path` key may be added or overwritten.
+    The `crontab` command is resolved before any read attempt, so a missing
+    command short-circuits to NO_COMMAND without reading. The listing is read
+    exactly once via `_read_crontab_entries`; a failed read yields UNREADABLE
+    instead of being mistaken for an empty table. Write helpers never reuse
+    this snapshot: each mutation re-reads freshly and fails closed.
 
-        Returns:
-            The wrapped function's return value, or `False` if the 'crontab' command is not available.
-        """
-        if not _crontab_available():
-            logger.warning(
-                "Cron configuration skipped: 'crontab' command not found on this system."
-            )
-            return False
-        crontab_path = shutil.which("crontab")
-        if crontab_path is None:
-            logger.warning(
-                "Cron configuration skipped: 'crontab' command not found on this system."
-            )
-            return False
-        if not isinstance(crontab_path, str):
-            logger.debug(
-                "shutil.which returned non-str (%s); falling back to literal 'crontab'.",
-                type(crontab_path).__name__,
-            )
-            crontab_path = "crontab"
-        return func(*args, crontab_path=crontab_path, **kwargs)
-
-    return wrapper
+    Returns:
+        CrontabSetupState: The resolved prompt-path state.
+    """
+    if not _crontab_available():
+        return CrontabSetupState.NO_COMMAND
+    crontab_path = shutil.which("crontab")
+    if crontab_path is None:
+        # Rare edge case: PATH changed between checks
+        return CrontabSetupState.NO_COMMAND
+    entries = _read_crontab_entries(crontab_path)
+    if entries is None:
+        return CrontabSetupState.UNREADABLE
+    return _classify_crontab_entries(entries)
 
 
 # Cron job schedule configurations
@@ -1746,20 +1777,33 @@ def _setup_automation(
         elif is_termux():
             # Termux: collect all cron and boot-script answers before mutating
             # services or files so a cancellation cannot leave partial changes.
-            cron_job_exists = check_cron_job_exists()
-            cron_prompt = False
-            cron_frequency: Optional[str]
-            if cron_job_exists:
-                cron_prompt = _coerce_bool(
-                    _safe_input(
-                        "A cron job is already set up. Do you want to reconfigure it? [y/n] (default: no): ",
-                        default="n",
-                    ),
-                    default=False,
+            crontab_state = _inspect_crontab_for_setup()
+            if crontab_state is CrontabSetupState.NO_COMMAND:
+                logger.warning(
+                    "Cron configuration skipped: 'crontab' command not found on this system."
                 )
-                cron_frequency = _prompt_for_cron_frequency() if cron_prompt else None
-            else:
-                cron_frequency = _prompt_for_cron_frequency()
+            elif crontab_state is CrontabSetupState.UNREADABLE:
+                logger.warning(
+                    "Cron configuration skipped: could not read the current crontab."
+                )
+            cron_skipped = crontab_state is CrontabSetupState.UNREADABLE
+            cron_job_exists = crontab_state is CrontabSetupState.FETCHTASTIC
+            cron_prompt = False
+            cron_frequency: Optional[str] = None
+            if not cron_skipped:
+                if cron_job_exists:
+                    cron_prompt = _coerce_bool(
+                        _safe_input(
+                            "A cron job is already set up. Do you want to reconfigure it? [y/n] (default: no): ",
+                            default="n",
+                        ),
+                        default=False,
+                    )
+                    cron_frequency = (
+                        _prompt_for_cron_frequency() if cron_prompt else None
+                    )
+                else:
+                    cron_frequency = _prompt_for_cron_frequency()
 
             boot_script_exists = check_boot_script_exists()
             boot_prompt = False
@@ -1794,7 +1838,7 @@ def _setup_automation(
                     )
                 else:
                     print("Cron job configuration left unchanged.")
-            else:
+            elif not cron_skipped:
                 _configure_cron_job(install_crond_needed=True, frequency=cron_frequency)
 
             if boot_script_exists:
@@ -1808,15 +1852,17 @@ def _setup_automation(
                 print("Boot script has not been set up.")
 
         else:
-            if not _crontab_available():
+            crontab_state = _inspect_crontab_for_setup()
+            if crontab_state is CrontabSetupState.NO_COMMAND:
                 print(
                     "Cron configuration skipped: 'crontab' command not found on this system."
                 )
                 return config
+            if crontab_state is CrontabSetupState.UNREADABLE:
+                print("Cron configuration skipped: could not read the current crontab.")
+                return config
 
-            # Linux/Mac: Check if any Fetchtastic cron jobs exist
-            any_cron_jobs_exist = check_cron_job_exists() or check_any_cron_jobs_exist()
-            if any_cron_jobs_exist:
+            if crontab_state is CrontabSetupState.FETCHTASTIC:
                 cron_prompt = _coerce_bool(
                     _safe_input(
                         "Fetchtastic cron jobs are already set up. Do you want to reconfigure them? [y/n] (default: no): ",
@@ -1852,7 +1898,21 @@ def _setup_automation(
                 else:
                     print("Cron job configurations left unchanged.")
             else:
-                cron_frequency = _prompt_for_cron_frequency()
+                configure_cron = True
+                if crontab_state in (
+                    CrontabSetupState.OTHER_ENTRIES,
+                    CrontabSetupState.FETCHTASTIC_REBOOT_ONLY,
+                ):
+                    configure_cron = _coerce_bool(
+                        _safe_input(
+                            "Existing cron entries were found. Do you want to configure a Fetchtastic cron job? [y/n] (default: no): ",
+                            default="n",
+                        ),
+                        default=False,
+                    )
+                cron_frequency = (
+                    _prompt_for_cron_frequency() if configure_cron else "none"
+                )
                 boot_default = "yes"
                 setup_reboot = _coerce_bool(
                     _safe_input(
@@ -1861,11 +1921,20 @@ def _setup_automation(
                     ),
                     default=True,
                 )
+
+                # All prompts for this branch are finished; mutate now.
                 _configure_cron_job(
                     install_crond_needed=False, frequency=cron_frequency
                 )
                 if setup_reboot:
                     setup_reboot_cron_job()
+                elif crontab_state is CrontabSetupState.FETCHTASTIC_REBOOT_ONLY:
+                    if remove_reboot_cron_job():
+                        print("Reboot cron job will not be set up.")
+                    else:
+                        print(
+                            "Failed to remove reboot cron job; it may still run on system startup."
+                        )
                 else:
                     print("Reboot cron job has not been set up.")
 
@@ -3635,34 +3704,6 @@ def remove_reboot_cron_job(*, crontab_path: str = "crontab") -> bool:
     return True
 
 
-@cron_check_command_required
-def check_any_cron_jobs_exist(*, crontab_path: str = "crontab") -> bool:
-    """
-    Check whether the current user's crontab contains any entries.
-
-    Parameters:
-        crontab_path (str): Path to the `crontab` executable used to list the user's crontab.
-
-    Returns:
-        True if at least one cron entry exists for the current user, False otherwise.
-    """
-    try:
-        result = subprocess.run(
-            [crontab_path, "-l"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=CRON_COMMAND_TIMEOUT_SECONDS,
-        )
-        if result.returncode != 0:
-            return False
-        existing_cron = result.stdout.strip()
-        return any(line.strip() for line in existing_cron.splitlines())
-    except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError) as exc:
-        logger.error(f"An error occurred while checking for existing cron jobs: {exc}")
-        return False
-
-
 def check_boot_script_exists() -> bool:
     """
     Determine whether the Termux boot script for Fetchtastic exists.
@@ -3674,38 +3715,6 @@ def check_boot_script_exists() -> bool:
     """
     boot_script = os.path.expanduser("~/.termux/boot/fetchtastic.sh")
     return os.path.exists(boot_script)
-
-
-@cron_check_command_required
-def check_cron_job_exists(*, crontab_path: str = "crontab") -> bool:
-    """
-    Determine whether any Fetchtastic cron entries exist in the current user's crontab (ignoring '@reboot' lines).
-
-    Parameters:
-        crontab_path (str): Path or command name for the `crontab` executable to invoke.
-
-    Returns:
-        True if any matching Fetchtastic cron entries are found (excluding lines that start with '@reboot'), False otherwise.
-    """
-    try:
-        result = subprocess.run(
-            [crontab_path, "-l"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=CRON_COMMAND_TIMEOUT_SECONDS,
-        )
-        if result.returncode != 0:
-            return False
-        existing_cron = result.stdout.strip()
-        return any(
-            ("# fetchtastic" in line or "fetchtastic download" in line)
-            for line in existing_cron.splitlines()
-            if not line.strip().startswith("@reboot")
-        )
-    except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError) as exc:
-        logger.error(f"An error occurred while checking for existing cron jobs: {exc}")
-        return False
 
 
 def load_config(directory: Optional[str] = None) -> Optional[Dict[str, Any]]:

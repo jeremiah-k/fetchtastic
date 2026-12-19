@@ -53,44 +53,6 @@ def test_remove_cron_job_skips_when_crontab_unavailable(mocker):
 
 @pytest.mark.configuration
 @pytest.mark.unit
-def test_check_cron_job_exists_file_not_found_returns_false(mocker):
-    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
-    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
-    mocker.patch("subprocess.run", side_effect=FileNotFoundError())
-    assert setup_config.check_cron_job_exists() is False
-
-
-@pytest.mark.configuration
-@pytest.mark.unit
-def test_check_any_cron_jobs_exist_file_not_found_returns_false(mocker):
-    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
-    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
-    mocker.patch("subprocess.run", side_effect=FileNotFoundError())
-    assert setup_config.check_any_cron_jobs_exist() is False
-
-
-@pytest.mark.configuration
-@pytest.mark.unit
-def test_check_cron_job_exists_skips_when_crontab_unavailable(mocker):
-    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
-    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=False)
-    mock_run = mocker.patch("subprocess.run")
-    assert setup_config.check_cron_job_exists() is False
-    mock_run.assert_not_called()
-
-
-@pytest.mark.configuration
-@pytest.mark.unit
-def test_check_any_cron_jobs_exist_skips_when_crontab_unavailable(mocker):
-    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
-    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=False)
-    mock_run = mocker.patch("subprocess.run")
-    assert setup_config.check_any_cron_jobs_exist() is False
-    mock_run.assert_not_called()
-
-
-@pytest.mark.configuration
-@pytest.mark.unit
 def test_setup_reboot_cron_job_skips_when_crontab_unavailable(mocker):
     mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
     mocker.patch("fetchtastic.setup_config._crontab_available", return_value=False)
@@ -119,15 +81,19 @@ def test_remove_reboot_cron_job_skips_when_crontab_unavailable(mocker):
 
 @pytest.mark.configuration
 @pytest.mark.unit
-def test_setup_automation_linux_skips_when_crontab_unavailable(mocker):
+def test_setup_automation_linux_skips_when_crontab_unavailable(mocker, capsys):
     mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
     mocker.patch("fetchtastic.setup_config.is_termux", return_value=False)
     mocker.patch("fetchtastic.setup_config._crontab_available", return_value=False)
-    mock_check_any = mocker.patch("fetchtastic.setup_config.check_any_cron_jobs_exist")
+    mock_run = mocker.patch("fetchtastic.setup_config.subprocess.run")
 
     config = {"EXISTING": "value"}
     assert setup_config._setup_automation(config, False, lambda _: True) == config
-    mock_check_any.assert_not_called()
+    mock_run.assert_not_called()
+    assert (
+        "Cron configuration skipped: 'crontab' command not found on this system."
+        in capsys.readouterr().out
+    )
 
 
 @pytest.mark.configuration
