@@ -1425,7 +1425,14 @@ def test_setup_automation_termux_new_cron_hourly(mocker):
     """Test _setup_automation on Termux for new cron job setup with hourly choice."""
     mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
     mocker.patch("fetchtastic.setup_config.is_termux", return_value=True)
-    mocker.patch("fetchtastic.setup_config.check_cron_job_exists", return_value=False)
+    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
+    mocker.patch(
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(returncode=0, stdout=""),
+    )
     mocker.patch(
         "fetchtastic.setup_config.check_boot_script_exists", return_value=False
     )
@@ -1450,7 +1457,17 @@ def test_setup_automation_termux_reconfig_cron(mocker):
     """Test _setup_automation on Termux for existing cron job reconfiguration."""
     mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
     mocker.patch("fetchtastic.setup_config.is_termux", return_value=True)
-    mocker.patch("fetchtastic.setup_config.check_cron_job_exists", return_value=True)
+    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
+    mocker.patch(
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(
+            returncode=0,
+            stdout="0 * * * * /usr/bin/fetchtastic download  # fetchtastic\n",
+        ),
+    )
     mocker.patch(
         "fetchtastic.setup_config.check_boot_script_exists", return_value=False
     )
@@ -1476,9 +1493,12 @@ def test_setup_automation_linux_new_setup(mocker):
     mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
     mocker.patch("fetchtastic.setup_config.is_termux", return_value=False)
     mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
-    mocker.patch("fetchtastic.setup_config.check_cron_job_exists", return_value=False)
     mocker.patch(
-        "fetchtastic.setup_config.check_any_cron_jobs_exist", return_value=False
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(returncode=0, stdout=""),
     )
 
     mock_input = mocker.patch("builtins.input")
@@ -1601,7 +1621,10 @@ def test_windows_shortcut_creation_scandir_fallback(mocker):
 @patch("fetchtastic.setup_config.yaml.safe_dump")
 @patch("fetchtastic.setup_config.menu_app.run_menu")
 @patch("fetchtastic.setup_config.menu_firmware.run_menu")
-@patch("fetchtastic.setup_config.check_any_cron_jobs_exist", return_value=False)
+@patch(
+    "fetchtastic.setup_config.subprocess.run",
+    return_value=MagicMock(returncode=0, stdout=""),
+)
 @patch("fetchtastic.setup_config.setup_cron_job")
 @patch("fetchtastic.setup_config.setup_reboot_cron_job")
 @patch("fetchtastic.cli.main")
@@ -1616,7 +1639,7 @@ def test_run_setup_first_run_linux_simple(
     mock_downloader_main,
     mock_setup_reboot_cron_job,
     mock_setup_cron_job,
-    mock_check_any_cron_jobs_exist,
+    mock_subprocess_run,
     mock_menu_firmware,
     mock_menu_app,
     mock_yaml_dump,
@@ -1784,7 +1807,6 @@ def test_run_setup_first_run_windows(
 @patch("fetchtastic.setup_config.migrate_pip_to_pipx")
 @patch("fetchtastic.setup_config.setup_cron_job")
 @patch("fetchtastic.setup_config.setup_boot_script")
-@patch("fetchtastic.setup_config.check_cron_job_exists", return_value=False)
 @patch("fetchtastic.setup_config.check_boot_script_exists", return_value=False)
 @patch("fetchtastic.cli.main")
 @patch("shutil.which")
@@ -1799,7 +1821,6 @@ def test_run_setup_first_run_termux(  # noqa: ARG001
     mock_shutil_which,
     mock_downloader_main,
     mock_check_boot_script_exists,
-    mock_check_cron_job_exists,
     mock_setup_boot_script,
     mock_setup_cron_job,
     mock_migrate_pip_to_pipx,
@@ -1818,6 +1839,8 @@ def test_run_setup_first_run_termux(  # noqa: ARG001
     mock_input,
 ):
     """Test a simple first-run setup process on a Termux system."""
+    mock_shutil_which.return_value = "/usr/bin/crontab"
+    mock_subprocess_run.return_value = MagicMock(returncode=0, stdout="")
     user_inputs = [
         "",  # Use default base directory
         "b",  # Both APKs and firmware
@@ -1872,7 +1895,13 @@ def test_run_setup_first_run_termux(  # noqa: ARG001
 @patch("fetchtastic.setup_config.yaml.safe_dump")
 @patch("fetchtastic.setup_config.yaml.safe_load")
 @patch("fetchtastic.setup_config.menu_firmware.run_menu")
-@patch("fetchtastic.setup_config.check_any_cron_jobs_exist", return_value=True)
+@patch(
+    "fetchtastic.setup_config.subprocess.run",
+    return_value=MagicMock(
+        returncode=0,
+        stdout="0 * * * * /usr/bin/fetchtastic download  # fetchtastic\n",
+    ),
+)
 @patch("fetchtastic.setup_config.remove_cron_job")
 @patch("fetchtastic.setup_config.remove_reboot_cron_job")
 @patch("fetchtastic.setup_config.setup_cron_job")
@@ -1891,7 +1920,7 @@ def test_run_setup_existing_config(
     mock_setup_cron_job,
     mock_remove_reboot_cron_job,
     mock_remove_cron_job,
-    mock_check_any_cron_jobs_exist,
+    mock_subprocess_run,
     mock_menu_firmware,
     mock_yaml_safe_load,
     mock_yaml_dump,
@@ -1902,6 +1931,7 @@ def test_run_setup_existing_config(
     mock_input,
 ):
     """Test the setup process when a configuration file already exists."""
+    mock_shutil_which.return_value = "/usr/bin/crontab"
     existing_config = {
         "BASE_DIR": "/tmp/meshtastic",  # nosec B108
         "SAVE_APKS": True,
@@ -1985,7 +2015,13 @@ def test_run_setup_existing_config(
 @patch("fetchtastic.setup_config.yaml.safe_load")
 @patch("fetchtastic.setup_config.menu_app.run_menu")
 @patch("fetchtastic.setup_config.menu_firmware.run_menu")
-@patch("fetchtastic.setup_config.check_any_cron_jobs_exist", return_value=True)
+@patch(
+    "fetchtastic.setup_config.subprocess.run",
+    return_value=MagicMock(
+        returncode=0,
+        stdout="0 * * * * /usr/bin/fetchtastic download  # fetchtastic\n",
+    ),
+)
 @patch("fetchtastic.setup_config.remove_cron_job")
 @patch("fetchtastic.setup_config.remove_reboot_cron_job")
 @patch("fetchtastic.setup_config.setup_cron_job")
@@ -2004,7 +2040,7 @@ def test_run_setup_partial_firmware_section(
     mock_setup_cron_job,
     mock_remove_reboot_cron_job,
     mock_remove_cron_job,
-    mock_check_any_cron_jobs_exist,
+    mock_subprocess_run,
     mock_menu_firmware,
     mock_menu_app,
     mock_yaml_safe_load,
@@ -2016,6 +2052,7 @@ def test_run_setup_partial_firmware_section(
     mock_input,
 ):
     """Partial firmware run should update firmware options without touching others."""
+    mock_shutil_which.return_value = "/usr/bin/crontab"
 
     existing_config = {
         "BASE_DIR": "/tmp/meshtastic",  # nosec B108 - test-only path
@@ -3745,3 +3782,47 @@ def test_setup_downloads_empty_firmware_selection_disables_nightlies(mocker):
     assert result_config["CHECK_FIRMWARE_NIGHTLIES"] is False
     # Retention preference preserved for future re-enable.
     assert result_config["FIRMWARE_NIGHTLY_VERSIONS_TO_KEEP"] == 3
+
+
+@pytest.mark.configuration
+@pytest.mark.unit
+def test_run_setup_continues_notifications_when_cron_unreadable(mocker, capsys):
+    """An unreadable crontab skips automation yet notifications still persist."""
+    mocker.patch("fetchtastic.setup_config.config_exists", return_value=(True, None))
+    mocker.patch("fetchtastic.setup_config.is_termux", return_value=False)
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch("fetchtastic.setup_config._setup_base", return_value={})
+    mocker.patch(
+        "fetchtastic.setup_config._setup_downloads", return_value=({}, False, False)
+    )
+    mocker.patch("fetchtastic.setup_config.version", return_value="0.0.0")
+    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
+    mocker.patch(
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(
+            returncode=2, stdout="", stderr="permission denied"
+        ),
+    )
+    mock_notifications = mocker.patch(
+        "fetchtastic.setup_config._setup_notifications",
+        side_effect=lambda config: {**config, "NOTIFY_ON_FIRMWARE": True},
+    )
+    mocker.patch(
+        "fetchtastic.setup_config._setup_github", side_effect=lambda config: config
+    )
+    mocker.patch("fetchtastic.setup_config.os.path.exists", return_value=True)
+    mocker.patch("builtins.open", mocker.mock_open())
+    mock_input = mocker.patch("builtins.input")
+    mock_input.side_effect = AssertionError("No prompts expected on unreadable crontab")
+    mock_yaml_dump = mocker.patch("fetchtastic.setup_config.yaml.safe_dump")
+
+    setup_config.run_setup(sections=["automation", "notifications"])
+
+    mock_notifications.assert_called_once()
+    mock_yaml_dump.assert_called_once()
+    saved_config = mock_yaml_dump.call_args.args[0]
+    assert saved_config["NOTIFY_ON_FIRMWARE"] is True
+    assert "could not read the current crontab" in capsys.readouterr().out
