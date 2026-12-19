@@ -1910,6 +1910,15 @@ def _setup_automation(
                         ),
                         default=False,
                     )
+                    if (
+                        crontab_state is CrontabSetupState.OTHER_ENTRIES
+                        and not configure_cron
+                    ):
+                        # Unrelated entries only: leave the foreign table
+                        # untouched instead of offering a Fetchtastic startup
+                        # entry alongside jobs we did not create.
+                        print("Cron job configuration left unchanged.")
+                        return config
                 cron_frequency = (
                     _prompt_for_cron_frequency() if configure_cron else "none"
                 )

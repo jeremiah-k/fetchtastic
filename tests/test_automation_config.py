@@ -507,6 +507,36 @@ def test_setup_automation_linux_empty_and_bsd_empty_tables_use_fresh_path(
     mock_popen.assert_not_called()
 
 
+def test_setup_automation_linux_empty_table_still_asks_startup_prompt(mocker, capsys):
+    """Empty tables keep the fresh prompts, including the startup question."""
+    mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
+    mocker.patch("fetchtastic.setup_config.is_termux", return_value=False)
+    mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
+    mocker.patch(
+        "fetchtastic.setup_config.shutil.which", return_value="/usr/bin/crontab"
+    )
+    mocker.patch(
+        "fetchtastic.setup_config.subprocess.run",
+        return_value=mocker.MagicMock(returncode=0, stdout=""),
+    )
+    mock_input = mocker.patch("builtins.input")
+    mock_input.side_effect = ["h", "n"]  # hourly cron, no reboot cron
+    mock_setup_cron = mocker.patch("fetchtastic.setup_config.setup_cron_job")
+    mock_setup_reboot = mocker.patch("fetchtastic.setup_config.setup_reboot_cron_job")
+    mock_popen = mocker.patch("fetchtastic.setup_config.subprocess.Popen")
+
+    setup_config._setup_automation({}, False, lambda _: True)
+
+    prompts = [call.args[0] for call in mock_input.call_args_list]
+    assert len(prompts) == 2
+    assert prompts[0].startswith("How often should Fetchtastic check for updates?")
+    assert prompts[1].startswith("Do you want Fetchtastic to run on system startup?")
+    assert "Reboot cron job has not been set up." in capsys.readouterr().out
+    mock_setup_cron.assert_called_once_with("hourly")
+    mock_setup_reboot.assert_not_called()
+    mock_popen.assert_not_called()
+
+
 def test_setup_automation_linux_mixed_crontab_single_snapshot_precedence(
     mocker, capsys
 ):
@@ -557,7 +587,7 @@ def test_setup_automation_linux_other_entries_prompt_no_claim(mocker, capsys):
         ),
     )
     mock_input = mocker.patch("builtins.input")
-    mock_input.side_effect = ["n", "n"]  # decline cron config, decline startup
+    mock_input.side_effect = ["n"]  # decline cron config; startup is never asked
     mock_popen = mocker.patch("fetchtastic.setup_config.subprocess.Popen")
     mock_setup_cron = mocker.patch("fetchtastic.setup_config.setup_cron_job")
     mock_setup_reboot = mocker.patch("fetchtastic.setup_config.setup_reboot_cron_job")
@@ -567,7 +597,8 @@ def test_setup_automation_linux_other_entries_prompt_no_claim(mocker, capsys):
     prompt = mock_input.call_args_list[0].args[0]
     assert "Existing cron entries were found" in prompt
     assert "Fetchtastic cron jobs are already set up" not in prompt
-    assert "Cron job has not been set up." in capsys.readouterr().out
+    assert len(mock_input.call_args_list) == 1
+    assert "Cron job configuration left unchanged." in capsys.readouterr().out
     mock_setup_cron.assert_not_called()
     mock_setup_reboot.assert_not_called()
     mock_popen.assert_not_called()
@@ -611,10 +642,10 @@ def test_setup_automation_linux_boot_only_table_declined_startup_removes_entry(
     mock_setup_reboot.assert_not_called()
 
 
-def test_setup_automation_linux_unrelated_entries_declined_startup_writes_nothing(
+def test_setup_automation_linux_other_entries_declined_skips_startup_prompt(
     mocker, capsys
 ):
-    """Declining startup on unrelated-only tables leaves the crontab untouched."""
+    """Declining the cron offer on unrelated tables skips startup entirely."""
     mocker.patch("fetchtastic.setup_config.platform.system", return_value="Linux")
     mocker.patch("fetchtastic.setup_config.is_termux", return_value=False)
     mocker.patch("fetchtastic.setup_config._crontab_available", return_value=True)
@@ -628,12 +659,20 @@ def test_setup_automation_linux_unrelated_entries_declined_startup_writes_nothin
         ),
     )
     mock_input = mocker.patch("builtins.input")
-    mock_input.side_effect = ["n", "n"]  # decline cron config, decline startup
+    mock_input.side_effect = ["n"]  # decline cron config; startup is never asked
     mock_popen = mocker.patch("fetchtastic.setup_config.subprocess.Popen")
+    mock_setup_cron = mocker.patch("fetchtastic.setup_config.setup_cron_job")
+    mock_setup_reboot = mocker.patch("fetchtastic.setup_config.setup_reboot_cron_job")
 
     setup_config._setup_automation({}, False, lambda _: True)
 
-    assert "Reboot cron job has not been set up." in capsys.readouterr().out
+    prompts = [call.args[0] for call in mock_input.call_args_list]
+    assert len(prompts) == 1
+    assert prompts[0].startswith("Existing cron entries were found")
+    assert not any("system startup" in prompt for prompt in prompts)
+    assert "Cron job configuration left unchanged." in capsys.readouterr().out
+    mock_setup_cron.assert_not_called()
+    mock_setup_reboot.assert_not_called()
     mock_popen.assert_not_called()
 
 
