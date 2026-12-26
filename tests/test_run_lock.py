@@ -633,3 +633,45 @@ def test_describe_holder_handles_payload_variants(tmp_path, payload_bytes, expec
 
     lock = RunLock(str(lock_path))
     assert lock.describe_holder().startswith(expected)
+
+
+def test_maintenance_lock_reports_contention_without_touching_holder(
+    tmp_path, monkeypatch
+):
+    """Maintenance must not run when another process owns the download lock."""
+    from fetchtastic.download import run_lock as run_lock_module
+    from fetchtastic.download.orchestrator import DownloadOrchestrator
+
+    lock_dir = tmp_path / "state" / "run-locks"
+    monkeypatch.setattr(run_lock_module, "default_run_lock_dir", lambda: str(lock_dir))
+    config = {"DOWNLOAD_DIR": str(tmp_path)}
+    holder = RunLock(run_lock_module.get_run_lock_path(str(tmp_path)))
+    assert holder.acquire() is RunLockAcquireResult.ACQUIRED
+
+    orchestrator = DownloadOrchestrator(config)
+    with orchestrator.maintenance_lock() as acquired:
+        assert acquired is False
+    assert holder.locked is True
+    holder.release()
+
+
+def test_cli_run_download_skips_maintenance_when_pipeline_lock_skipped(
+    tmp_path, mocker
+):
+    """A contended pipeline must not later run unlocked cleanup/tracking."""
+    from fetchtastic.download.cli_integration import DownloadCLIIntegration
+
+    integration = DownloadCLIIntegration()
+    config = {"DOWNLOAD_DIR": str(tmp_path)}
+    orchestrator = mocker.MagicMock()
+    orchestrator.pipeline_lock_skipped = True
+    orchestrator.run_download_pipeline.return_value = ([], [])
+    orchestrator.get_latest_versions.return_value = {}
+    mocker.patch(
+        "fetchtastic.download.cli_integration.DownloadOrchestrator",
+        return_value=orchestrator,
+    )
+    integration.run_download(config=config, force_refresh=False)
+
+    orchestrator.cleanup_old_versions.assert_not_called()
+    orchestrator.update_version_tracking.assert_not_called()
