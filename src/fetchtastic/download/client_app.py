@@ -59,6 +59,7 @@ from fetchtastic.constants import (
 )
 from fetchtastic.log_utils import logger
 from fetchtastic.utils import (
+    _classify_fdroid_apk_pattern,
     coerce_bool,
     expand_apk_selected_patterns,
     expand_fdroid_flavor_patterns,
@@ -169,10 +170,79 @@ def _resolve_character_class_abi(lower: str) -> str | None:
         # Check stable alias: app-<flavor>-<abi>-release.apk
         if _fnmatch.fnmatch(f"app-{flavor}-{known_abi}-release.apk", lower):
             return known_abi
+        # Check androidApp stable alias: androidapp-<flavor>-<abi>-release.apk
+        if _fnmatch.fnmatch(f"androidapp-{flavor}-{known_abi}-release.apk", lower):
+            return known_abi
         # Check snapshot alias: androidapp-<flavor>-<abi>-debug-<digits>.apk
         if _fnmatch.fnmatch(f"androidapp-{flavor}-{known_abi}-debug-12345.apk", lower):
             return known_abi
     return None
+
+
+def _matches_generic_apk_patterns(
+    asset_name: str, expanded_patterns: list[str]
+) -> bool:
+    """Match flavorless glob patterns by filename, then legacy substring rules."""
+    lowered_name = asset_name.lower()
+    for pattern in expanded_patterns:
+        if not isinstance(pattern, str):
+            continue
+        stripped = pattern.strip()
+        if not stripped:
+            continue
+        if any(ch in stripped for ch in "*?[") and fnmatch.fnmatchcase(
+            lowered_name, stripped.lower()
+        ):
+            return True
+    return matches_selected_patterns(asset_name, expanded_patterns)
+
+
+def _matches_apk_selection_semantically(
+    asset_name: str,
+    selected_patterns: list[str],
+    expanded_patterns: list[str],
+) -> bool:
+    """Return whether an Android APK asset matches configured patterns semantically.
+
+    Pattern ABI states mirror ``_parse_apk_identity``:
+    - Exact ABI (e.g. ``arm64-v8a``) matches only that ABI.
+    - Wildcard (e.g. ``*fdroid*.apk``) matches every ABI for the flavor.
+    - No ABI (e.g. ``app-google-release.apk``) matches universal only.
+    - Malformed character classes fail closed to universal only.
+
+    Assets without an explicit ABI token (for example legacy ``meshtastic.apk``)
+    are treated as universal so they match google release assets.
+    """
+    raw_patterns = [
+        pattern.strip()
+        for pattern in selected_patterns
+        if isinstance(pattern, str) and pattern.strip()
+    ]
+    asset_id = _parse_apk_identity(asset_name)
+    if asset_id is None:
+        return _matches_generic_apk_patterns(asset_name, expanded_patterns)
+    explicit_abis: dict[str, set[str | None]] = {}
+    for pattern in raw_patterns:
+        pat_id = _parse_apk_identity(pattern)
+        if pat_id is None:
+            continue
+        is_legacy_generic = (
+            pat_id.abi is None
+            and "[" not in pattern
+            and _classify_fdroid_apk_pattern(pattern) == "legacy"
+        )
+        abi = _ABI_WILDCARD if is_legacy_generic else pat_id.abi
+        explicit_abis.setdefault(pat_id.flavor, set()).add(abi)
+    asset_abi = asset_id.abi if asset_id.abi is not None else "universal"
+    abis_for_flavor = explicit_abis.get(asset_id.flavor, set())
+    if _ABI_WILDCARD in abis_for_flavor:
+        return True
+    specific_abis = abis_for_flavor - {None, _ABI_WILDCARD}
+    if specific_abis:
+        return asset_abi in specific_abis
+    if None in abis_for_flavor:
+        return asset_abi == "universal"
+    return _matches_generic_apk_patterns(asset_name, expanded_patterns)
 
 
 def is_client_app_asset_name(asset_name: str) -> bool:
@@ -940,7 +1010,164 @@ class MeshtasticClientAppDownloader(BaseDownloader):
             return False
         if self._is_excluded(asset_name):
             return False
+        if is_android_asset_name(asset_name):
+            return _matches_apk_selection_semantically(
+                asset_name, raw_selected, selected
+            )
         return matches_selected_patterns(asset_name, selected)
+
+    def _pattern_matches_recognized_asset(self, pattern: str, asset: Asset) -> bool:
+        """Return whether one raw pattern directly matches a recognized asset."""
+        asset_name = asset.name or ""
+        if not asset_name:
+            return False
+        expanded = expand_apk_selected_patterns([pattern])
+        if not expanded:
+            return False
+        if is_android_asset_name(asset_name):
+            return _matches_apk_selection_semantically(asset_name, [pattern], expanded)
+        return matches_selected_patterns(asset_name, expanded)
+
+    def _find_universal_fallback_asset(
+        self,
+        recognized_assets: list[Asset],
+        pattern_id: ApkIdentity,
+    ) -> Asset | None:
+        """Return the first selectable universal asset for the pattern's flavor."""
+        for asset in recognized_assets:
+            if not is_android_asset_name(asset.name):
+                continue
+            asset_id = _parse_apk_identity(asset.name)
+            if asset_id is None or asset_id.flavor != pattern_id.flavor:
+                continue
+            asset_abi = asset_id.abi if asset_id.abi is not None else "universal"
+            if asset_abi != "universal":
+                continue
+            if self._is_excluded(asset.name):
+                continue
+            return asset
+        return None
+
+    def get_selected_assets(self, release: Release) -> list[Asset]:
+        """Return recognized release assets selected by config, with fallback.
+
+        When a configured pattern targets a specific ABI for a flavor but the
+        release publishes no asset for that ABI, the release's universal asset
+        for the same flavor is selected instead (once), unless excluded.
+        """
+        recognized_assets = [
+            asset for asset in self.get_assets(release) if getattr(asset, "name", None)
+        ]
+        selected = [
+            asset
+            for asset in recognized_assets
+            if self.should_download_asset(asset.name)
+        ]
+        selected_names = {asset.name for asset in selected}
+        raw_selected = self.config.get("SELECTED_APP_ASSETS")
+        if not raw_selected or raw_selected == ["*"]:
+            return selected
+        raw_patterns = [raw_selected] if isinstance(raw_selected, str) else raw_selected
+        for raw_pattern in raw_patterns:
+            if not isinstance(raw_pattern, str):
+                continue
+            pattern = raw_pattern.strip()
+            if not pattern:
+                continue
+            pattern_id = _parse_apk_identity(pattern)
+            if (
+                pattern_id is None
+                or pattern_id.abi is None
+                or pattern_id.abi in (_ABI_WILDCARD, "universal")
+            ):
+                continue
+            if any(
+                self._pattern_matches_recognized_asset(pattern, asset)
+                for asset in recognized_assets
+            ):
+                continue
+            fallback = self._find_universal_fallback_asset(
+                recognized_assets, pattern_id
+            )
+            if fallback is None:
+                continue
+            logger.warning(
+                "Selected client app pattern %s targets ABI %s for flavor %s "
+                "but matches no asset in release %s; falling back to universal "
+                "asset %s",
+                pattern,
+                pattern_id.abi,
+                pattern_id.flavor,
+                release.tag_name,
+                fallback.name,
+            )
+            if fallback.name not in selected_names:
+                selected.append(fallback)
+                selected_names.add(fallback.name)
+        return selected
+
+    def describe_unmatched_client_app_selection(self, release: Release) -> str | None:
+        """Describe raw selected patterns that match no recognized release asset.
+
+        Universal fallback selection is reported as a note so a split pattern
+        on a universal-only release still warns even though it downloads.
+        """
+        raw_selected = self.config.get("SELECTED_APP_ASSETS")
+        if raw_selected is None:
+            return None
+        if isinstance(raw_selected, str):
+            raw_patterns = [raw_selected]
+        else:
+            try:
+                raw_patterns = list(raw_selected)
+            except TypeError:
+                return None
+        patterns = [
+            pattern.strip()
+            for pattern in raw_patterns
+            if isinstance(pattern, str) and pattern.strip()
+        ]
+        if not patterns or patterns == ["*"]:
+            return None
+        recognized_assets = [
+            asset for asset in self.get_assets(release) if getattr(asset, "name", None)
+        ]
+        if not recognized_assets:
+            return None
+        asset_names = [asset.name for asset in recognized_assets]
+        unmatched: list[str] = []
+        for pattern in patterns:
+            if any(
+                self._pattern_matches_recognized_asset(pattern, asset)
+                for asset in recognized_assets
+            ):
+                continue
+            detail = (
+                f"selected client app pattern '{pattern}' matches no release assets"
+            )
+            pattern_id = _parse_apk_identity(pattern)
+            if (
+                pattern_id is not None
+                and pattern_id.abi is not None
+                and pattern_id.abi not in (_ABI_WILDCARD, "universal")
+            ):
+                fallback = self._find_universal_fallback_asset(
+                    recognized_assets, pattern_id
+                )
+                if fallback is not None:
+                    detail += (
+                        f" (ABI {pattern_id.abi} is unavailable for flavor "
+                        f"{pattern_id.flavor}; universal fallback "
+                        f"'{fallback.name}' will be selected)"
+                    )
+            unmatched.append(detail)
+        if not unmatched:
+            return None
+        return (
+            "; ".join(unmatched)
+            + ". Available recognized release assets: "
+            + ", ".join(asset_names)
+        )
 
     def download_app(self, release: Release, asset: Asset) -> DownloadResult:
         if is_snapshot_tag(release.tag_name):
@@ -1058,11 +1285,7 @@ class MeshtasticClientAppDownloader(BaseDownloader):
             return False
         if not os.path.isdir(version_dir):
             return False
-        expected_assets = [
-            asset
-            for asset in self.get_assets(release)
-            if self.should_download_asset(asset.name)
-        ]
+        expected_assets = self.get_selected_assets(release)
         if not expected_assets:
             return False
         for asset in expected_assets:
@@ -1704,26 +1927,7 @@ class MeshtasticClientAppDownloader(BaseDownloader):
                 or matches_selected_patterns(stable_alias, [extract_base_name(pattern)])
                 for pattern in desktop_patterns
             )
-        asset_id = _parse_apk_identity(asset_name)
-        if asset_id is None:
-            return False
-        explicit_abis: dict[str, set[str | None]] = {}
-        for pattern in expanded:
-            pat_id = _parse_apk_identity(pattern)
-            if pat_id is None:
-                continue
-            if pat_id.flavor not in explicit_abis:
-                explicit_abis[pat_id.flavor] = set()
-            explicit_abis[pat_id.flavor].add(pat_id.abi)
-        abis_for_flavor = explicit_abis.get(asset_id.flavor, set())
-        if _ABI_WILDCARD in abis_for_flavor:
-            return True
-        specific_abis = abis_for_flavor - {None, _ABI_WILDCARD}
-        if specific_abis:
-            return asset_id.abi in specific_abis
-        if None in abis_for_flavor:
-            return asset_id.abi == "universal"
-        return matches_selected_patterns(asset_name, expanded)
+        return _matches_apk_selection_semantically(asset_name, raw_selected, expanded)
 
     def get_snapshot_target_path(
         self,
