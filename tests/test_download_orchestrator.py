@@ -1284,6 +1284,7 @@ class TestDownloadOrchestrator:
         orch.client_app_downloader.update_release_history = Mock(return_value={})
         orch.client_app_downloader.handle_prereleases = Mock(return_value=[prerelease])
         orch.client_app_downloader.should_download_prerelease = Mock(return_value=False)
+        orch.client_app_downloader.is_prerelease_newer_than = Mock(return_value=False)
         orch.client_app_downloader.is_release_complete = Mock(return_value=True)
         orch.client_app_downloader.get_assets = Mock(
             side_effect=lambda release: release.assets

@@ -157,6 +157,7 @@ def test_already_complete_prerelease_no_cleanup(tmp_path, cache_manager):
 
     orch.client_app_downloader.handle_prereleases = Mock(return_value=[prerelease])
     orch.client_app_downloader.should_download_prerelease = Mock(return_value=False)
+    orch.client_app_downloader.is_prerelease_newer_than = Mock(return_value=False)
     orch.client_app_downloader.should_download_asset = Mock(return_value=True)
     orch.client_app_downloader.is_release_complete = Mock(return_value=True)
     orch.client_app_downloader.download_app = Mock()

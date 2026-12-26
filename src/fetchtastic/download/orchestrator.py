@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -20,7 +21,9 @@ from packaging.version import Version
 
 from fetchtastic.client_app_config import normalize_client_app_config
 from fetchtastic.constants import (
+    ANDROID_FILE_TYPES,
     APKS_DIR_NAME,
+    CLIENT_APP_FILE_TYPES,
     DEFAULT_APP_VERSIONS_TO_KEEP,
     DEFAULT_CHECK_BOOTLOADERS,
     DEFAULT_CHECK_FIRMWARE_NIGHTLIES,
@@ -28,10 +31,12 @@ from fetchtastic.constants import (
     DEFAULT_FIRMWARE_VERSIONS_TO_KEEP,
     DEFAULT_KEEP_LAST_BETA,
     DEFAULT_PRERELEASE_COMMITS_TO_FETCH,
+    DESKTOP_FILE_TYPES,
     ERROR_TYPE_RETRY_FAILURE,
     ERROR_TYPE_REVOKED_RELEASE,
     ERROR_TYPE_UNKNOWN,
     EXECUTABLE_PERMISSIONS,
+    FILE_TYPE_ANDROID_PRERELEASE,
     FILE_TYPE_APP_SNAPSHOT,
     FILE_TYPE_BOOTLOADER,
     FILE_TYPE_CLIENT_APP,
@@ -80,6 +85,14 @@ from .interfaces import Asset, DownloadResult, Release
 from .prerelease_history import PrereleaseHistoryManager
 from .run_lock import RunLock, RunLockAcquireResult, get_run_lock_path
 from .version import VersionManager, is_prerelease_directory
+
+_STABLE_CLIENT_APP_RESULT_TYPES = (
+    CLIENT_APP_FILE_TYPES | ANDROID_FILE_TYPES | DESKTOP_FILE_TYPES
+) - {
+    FILE_TYPE_CLIENT_APP_PRERELEASE,
+    FILE_TYPE_ANDROID_PRERELEASE,
+    FILE_TYPE_DESKTOP_PRERELEASE,
+}
 
 
 def is_connected_to_wifi() -> bool:
@@ -224,6 +237,9 @@ class DownloadOrchestrator:
         # release (a skipped, unmatched release is never a latest release).
         self.latest_client_app_tag: Optional[str] = None
         self.client_app_run_processed: bool = False
+        # Stable releases whose selected assets were evaluated this run; used
+        # after the retry stage to finalize the run-scoped tracking outcome.
+        self._client_app_stable_releases_for_run: List[Release] = []
         self.wifi_skipped: bool = False
         self.available_new_firmware_versions: List[str] = []
         self.available_new_client_app_versions: List[str] = []
@@ -342,6 +358,7 @@ class DownloadOrchestrator:
         self._client_app_downloads_processed = False
         self.latest_client_app_tag = None
         self.client_app_run_processed = False
+        self._client_app_stable_releases_for_run = []
         self.release_check_failed = False
         self.pipeline_lock_skipped = False
 
@@ -408,6 +425,7 @@ class DownloadOrchestrator:
 
         # Retry failed downloads
         self._retry_failed_downloads()
+        self._finalize_client_app_tracking_after_retry()
 
         # Finalize any in-flight firmware-nightly transaction now that retries
         # have run. No-op unless a nightly build is pending finalization.
@@ -602,6 +620,34 @@ class DownloadOrchestrator:
             self._run_lock.release()
             self._run_lock = None
 
+    @contextmanager
+    def maintenance_lock(self):
+        """Serialize post-download cleanup/tracking with another run."""
+        result = self._acquire_run_lock()
+        if result is RunLockAcquireResult.CONTENDED:
+            holder = (
+                self._run_lock.describe_holder()
+                if self._run_lock is not None
+                else "unknown holder"
+            )
+            self._release_run_lock()
+            logger.warning(
+                "Another fetchtastic download run is active (%s); skipping "
+                "cleanup and tracking maintenance.",
+                holder,
+            )
+            yield False
+            return
+        if result is RunLockAcquireResult.UNAVAILABLE:
+            logger.warning(
+                "Cross-process run lock is unavailable; proceeding unlocked. "
+                "Avoid overlapping fetchtastic runs for this invocation."
+            )
+        try:
+            yield True
+        finally:
+            self._release_run_lock()
+
     def _discover_available_versions_when_wifi_skipped(self) -> None:
         self._discover_available_firmware_versions_when_wifi_skipped()
         self._discover_available_client_app_versions_when_wifi_skipped()
@@ -711,6 +757,7 @@ class DownloadOrchestrator:
             )
             return
         self._client_app_downloads_processed = True
+        self._client_app_stable_releases_for_run = []
         try:
             if not self.config.get("SAVE_CLIENT_APPS", False):
                 logger.info("Client app downloads are disabled in configuration")
@@ -762,8 +809,14 @@ class DownloadOrchestrator:
             stable_releases = [
                 r for r in app_releases if self._is_client_app_stable_release(r)
             ]
+            if self._client_app_downloader_class_provides("get_stable_releases_sorted"):
+                stable_candidates = (
+                    self.client_app_downloader.get_stable_releases_sorted(app_releases)
+                )
+            else:
+                stable_candidates = stable_releases
             releases_to_process = []
-            for release in stable_releases[:keep_count]:
+            for release in stable_candidates[:keep_count]:
                 if not self._get_selected_client_app_assets(release):
                     unmatched_selection = self._describe_unmatched_client_app_selection(
                         release
@@ -777,6 +830,7 @@ class DownloadOrchestrator:
                         )
                     continue
                 releases_to_process.append(release)
+            self._client_app_stable_releases_for_run = list(releases_to_process)
 
             for release in releases_to_process:
                 self.client_app_downloader.ensure_release_notes(release)
@@ -827,10 +881,13 @@ class DownloadOrchestrator:
 
             logger.info("Checking for client app prereleases...")
             prereleases = self.client_app_downloader.handle_prereleases(app_releases)
+            prerelease_baseline = self._get_tracked_prerelease_tag(
+                self.client_app_downloader
+            )
             successful_prereleases: list[Release] = []
             for prerelease in prereleases:
-                is_newer = self.client_app_downloader.should_download_prerelease(
-                    prerelease.tag_name
+                is_newer = self._is_prerelease_newer_than_baseline(
+                    prerelease.tag_name, prerelease_baseline
                 )
                 selected_assets = self._get_selected_client_app_assets(prerelease)
                 unmatched_selection = self._describe_unmatched_client_app_selection(
@@ -1020,6 +1077,22 @@ class DownloadOrchestrator:
         except (OSError, ValueError, TypeError):
             return None
         return tracked if isinstance(tracked, str) and tracked else None
+
+    def _is_prerelease_newer_than_baseline(
+        self,
+        prerelease_tag: str,
+        baseline_tag: Optional[str],
+    ) -> bool:
+        """Classify a prerelease against the pre-run tracking baseline."""
+        if self._client_app_downloader_class_provides("is_prerelease_newer_than"):
+            return bool(
+                self.client_app_downloader.is_prerelease_newer_than(
+                    prerelease_tag, baseline_tag
+                )
+            )
+        return bool(
+            self.client_app_downloader.should_download_prerelease(prerelease_tag)
+        )
 
     def _ensure_client_app_releases(self, limit: Optional[int] = None) -> List[Release]:
         """Return cached client app releases, fetching them once when needed."""
@@ -1778,6 +1851,80 @@ class DownloadOrchestrator:
             return None
 
         return max(releases, key=self._successful_release_sort_key)
+
+    def _client_app_release_has_completed_results(self, release: Release) -> bool:
+        """Return whether final results cover every selected asset for ``release``."""
+        tag = release.tag_name
+        if any(result.release_tag == tag for result in self.failed_downloads):
+            return False
+        try:
+            selected_assets = self._get_selected_client_app_assets(release)
+        except (requests.RequestException, OSError, ValueError, TypeError):
+            return False
+        if not selected_assets:
+            return False
+        successful = [
+            result
+            for result in self.download_results
+            if result.release_tag == tag
+            and result.file_type in _STABLE_CLIENT_APP_RESULT_TYPES
+            and self._counts_as_completed_result(result)
+        ]
+        if not successful:
+            return False
+        selected_urls = {
+            str(asset.download_url)
+            for asset in selected_assets
+            if getattr(asset, "download_url", None)
+        }
+        successful_urls = {
+            str(result.download_url)
+            for result in successful
+            if getattr(result, "download_url", None)
+        }
+        if selected_urls and successful_urls:
+            return selected_urls.issubset(successful_urls)
+        return len(successful) >= len(selected_assets)
+
+    def _client_app_release_is_completed(self, release: Release) -> bool:
+        """Return whether a stable client app release is complete after retries."""
+        try:
+            complete = self.client_app_downloader.is_release_complete(release)
+        except (
+            AttributeError,
+            requests.RequestException,
+            OSError,
+            ValueError,
+            TypeError,
+        ):
+            complete = False
+        if complete is True:
+            return True
+        return self._client_app_release_has_completed_results(release)
+
+    def _finalize_client_app_tracking_after_retry(self) -> None:
+        """Reconcile the stable tracking outcome with successful retries."""
+        if (
+            not self.client_app_run_processed
+            or not self._client_app_stable_releases_for_run
+        ):
+            return
+        completed = [
+            release
+            for release in self._client_app_stable_releases_for_run
+            if self._client_app_release_is_completed(release)
+        ]
+        latest = self._select_latest_successful_release(completed)
+        if latest is None or latest.tag_name == self.latest_client_app_tag:
+            return
+        self.latest_client_app_tag = latest.tag_name
+        update_pointer = getattr(
+            self.client_app_downloader,
+            "update_latest_pointer_for_release",
+            None,
+        )
+        if callable(update_pointer):
+            update_pointer(latest)
 
     @staticmethod
     def _counts_as_completed_result(result: DownloadResult) -> bool:

@@ -18,6 +18,8 @@ Three behavior groups are covered here:
    prerelease lists; newer tags do.
 """
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -30,6 +32,7 @@ from fetchtastic.constants import (
 from fetchtastic.download.cli_integration import DownloadCLIIntegration
 from fetchtastic.download.interfaces import DownloadResult, Release
 from fetchtastic.download.orchestrator import DownloadOrchestrator
+from fetchtastic.download.version import VersionManager
 
 pytestmark = [pytest.mark.unit, pytest.mark.core_downloads]
 
@@ -487,7 +490,12 @@ class TestPrereleaseBackfillIsolation:
 
         integration = DownloadCLIIntegration()
         integration.orchestrator = orchestrator
-        report = integration._collect_download_report(orchestrator.download_results)
+        integration.client_app_downloader = fake
+        fake.version_manager = VersionManager()
+        report = integration._collect_download_report(
+            orchestrator.download_results,
+            {"current": "v2.7.9", "prerelease": "v2.7.9-beta.1"},
+        )
 
         # Backfill results still count as downloads of this run…
         assert "v2.7.9-beta.1" in [r.release_tag for r in orchestrator.download_results]
@@ -495,11 +503,8 @@ class TestPrereleaseBackfillIsolation:
         assert "v2.7.9-beta.1" in fake.prerelease_tracking_updates
         # …but only the newly tracked/newer tag reaches report/notification lists.
         assert report.downloaded_client_app_prereleases == ["v2.7.10-beta.1"]
-        assert all(
-            "v2.7.9-beta.1" not in versions
-            for versions in (report.new_client_app_versions,)
-        )
-        assert "v2.7.10-beta.1" in report.downloaded_client_app_prereleases
+        assert "v2.7.9-beta.1" not in report.new_client_app_versions
+        assert report.new_client_app_versions == ["v2.7.10-beta.1"]
 
     def test_report_keeps_results_without_backfill_attribute(self, orchestrator):
         """Consumers passing legacy result objects without the flag are unaffected."""
@@ -515,3 +520,200 @@ class TestPrereleaseBackfillIsolation:
         report = integration._collect_download_report([legacy])
 
         assert report.downloaded_client_app_prereleases == ["v2.7.11-beta.1"]
+
+
+def test_finalize_after_retry_updates_stable_tracking(orchestrator):
+    """A retry-completed newer stable release becomes the tracked outcome."""
+    fake = FakeSelectedAssetsDownloader()
+    newer = _release("v2.7.10", assets=("app-foss-universal-release.apk",))
+    older = _release("v2.7.9", assets=("app-foss-universal-release.apk",))
+    fake.releases = [newer, older]
+    fake.selected_by_tag = {
+        "v2.7.10": list(newer.assets),
+        "v2.7.9": list(older.assets),
+    }
+    fake.complete_tags = {"v2.7.9"}
+
+    def _download(release, _asset):
+        fake.downloaded_tags.append(release.tag_name)
+        if release.tag_name == "v2.7.10":
+            return DownloadResult(
+                success=False,
+                release_tag=release.tag_name,
+                file_type=FILE_TYPE_CLIENT_APP,
+                error_message="temporary failure",
+                download_url="https://example.invalid/newer.apk",
+                file_path="/tmp/newer.apk",
+                is_retryable=True,
+            )
+        return DownloadResult(
+            success=True,
+            release_tag=release.tag_name,
+            file_path="/tmp/older.apk",
+            file_type=FILE_TYPE_CLIENT_APP,
+        )
+
+    fake.download_app = _download
+    orchestrator.client_app_downloader = fake
+    orchestrator._process_client_app_downloads()
+    assert orchestrator.latest_client_app_tag == "v2.7.9"
+
+    fake.complete_tags.add("v2.7.10")
+    orchestrator._finalize_client_app_tracking_after_retry()
+
+    assert orchestrator.latest_client_app_tag == "v2.7.10"
+    assert fake.pointer_updates == ["v2.7.9", "v2.7.10"]
+
+
+def test_stable_candidates_use_retention_order(tmp_path):
+    """Download candidates use the same semantic order as retention."""
+    asset = SimpleNamespace(name="app-foss-universal-release.apk")
+    lower = Release(tag_name="v2.7.9", prerelease=False, assets=[asset])
+    higher = Release(tag_name="v2.7.10", prerelease=False, assets=[asset])
+    orch = DownloadOrchestrator(
+        {
+            "DOWNLOAD_DIR": str(tmp_path / "downloads"),
+            "SAVE_CLIENT_APPS": True,
+            "APP_VERSIONS_TO_KEEP": 1,
+            "SELECTED_APP_ASSETS": ["app-foss-universal-release.apk"],
+        }
+    )
+    downloader = orch.client_app_downloader
+    downloader.get_releases = Mock(return_value=[lower, higher])
+    downloader.update_release_history = Mock(return_value={})
+    downloader.handle_prereleases = Mock(return_value=[])
+    downloader.ensure_release_notes = Mock()
+    downloader.format_release_log_suffix = Mock(return_value="")
+    downloader.is_release_complete = Mock(return_value=False)
+    downloader.update_latest_pointer_for_release = Mock(return_value=True)
+
+    with patch.object(
+        orch, "_download_client_app_release", return_value=True
+    ) as download:
+        orch._process_client_app_downloads()
+
+    download.assert_called_once_with(higher)
+    assert orch.latest_client_app_tag == "v2.7.10"
+
+
+def test_backfill_baseline_unchanged_by_earlier_backfills(tmp_path, mocker):
+    """Earlier backfill writes cannot lower the baseline for later tags."""
+    orch = DownloadOrchestrator(
+        {
+            "DOWNLOAD_DIR": str(tmp_path / "downloads"),
+            "SAVE_CLIENT_APPS": True,
+            "APP_VERSIONS_TO_KEEP": 2,
+            "CHECK_APP_PRERELEASES": True,
+            "SELECTED_APP_ASSETS": ["app-foss-universal-release.apk"],
+        }
+    )
+    downloader = orch.client_app_downloader
+    tracking_file = Path(downloader.get_prerelease_tracking_file())
+    tracking_file.parent.mkdir(parents=True, exist_ok=True)
+    tracking_file.write_text(
+        json.dumps({"latest_version": "v2.8.0-open.2"}), encoding="utf-8"
+    )
+    asset = SimpleNamespace(
+        name="app-foss-universal-release.apk",
+        download_url="https://example.invalid/app.apk",
+        size=4,
+    )
+    closed = Release(
+        tag_name="v2.8.0-closed.8",
+        prerelease=True,
+        published_at="2026-02-10T00:00:00Z",
+        assets=[asset],
+    )
+    opened = Release(
+        tag_name="v2.8.0-open.1",
+        prerelease=True,
+        published_at="2026-02-05T00:00:00Z",
+        assets=[asset],
+    )
+    mocker.patch.object(downloader, "get_releases", return_value=[closed, opened])
+    mocker.patch.object(downloader, "handle_prereleases", return_value=[closed, opened])
+    mocker.patch.object(downloader, "update_release_history", return_value={})
+    mocker.patch.object(downloader, "ensure_release_notes")
+    mocker.patch.object(downloader, "format_release_log_suffix", return_value="")
+    mocker.patch.object(downloader, "is_release_complete", return_value=False)
+    mocker.patch.object(
+        downloader,
+        "download_app",
+        side_effect=lambda release, _asset: DownloadResult(
+            success=True,
+            release_tag=release.tag_name,
+            file_type=FILE_TYPE_CLIENT_APP_PRERELEASE,
+            file_path="/tmp/app.apk",
+            was_skipped=False,
+        ),
+    )
+    mocker.patch.object(
+        downloader, "update_latest_pointer_for_release", return_value=True
+    )
+
+    orch._process_client_app_downloads()
+
+    by_tag = {result.release_tag: result for result in orch.download_results}
+    assert by_tag["v2.8.0-closed.8"].is_backfill is True
+    assert by_tag["v2.8.0-open.1"].is_backfill is True
+    assert (
+        json.loads(tracking_file.read_text(encoding="utf-8"))["latest_version"]
+        == "v2.8.0-open.2"
+    )
+
+
+def test_first_run_without_prerelease_baseline_marks_all_active_new(tmp_path, mocker):
+    """An absent baseline stays absent while classifying the first-run tags."""
+    orch = DownloadOrchestrator(
+        {
+            "DOWNLOAD_DIR": str(tmp_path / "downloads"),
+            "SAVE_CLIENT_APPS": True,
+            "APP_VERSIONS_TO_KEEP": 2,
+            "CHECK_APP_PRERELEASES": True,
+            "SELECTED_APP_ASSETS": ["app-foss-universal-release.apk"],
+        }
+    )
+    downloader = orch.client_app_downloader
+    asset = SimpleNamespace(
+        name="app-foss-universal-release.apk",
+        download_url="https://example.invalid/app.apk",
+        size=4,
+    )
+    open2 = Release(
+        tag_name="v2.8.0-open.2",
+        prerelease=True,
+        published_at="2026-02-10T00:00:00Z",
+        assets=[asset],
+    )
+    open1 = Release(
+        tag_name="v2.8.0-open.1",
+        prerelease=True,
+        published_at="2026-02-05T00:00:00Z",
+        assets=[asset],
+    )
+    mocker.patch.object(downloader, "get_releases", return_value=[open2, open1])
+    mocker.patch.object(downloader, "handle_prereleases", return_value=[open2, open1])
+    mocker.patch.object(downloader, "update_release_history", return_value={})
+    mocker.patch.object(downloader, "ensure_release_notes")
+    mocker.patch.object(downloader, "format_release_log_suffix", return_value="")
+    mocker.patch.object(downloader, "is_release_complete", return_value=False)
+    mocker.patch.object(
+        downloader,
+        "download_app",
+        side_effect=lambda release, _asset: DownloadResult(
+            success=True,
+            release_tag=release.tag_name,
+            file_type=FILE_TYPE_CLIENT_APP_PRERELEASE,
+            file_path="/tmp/app.apk",
+            was_skipped=False,
+        ),
+    )
+    mocker.patch.object(
+        downloader, "update_latest_pointer_for_release", return_value=True
+    )
+
+    orch._process_client_app_downloads()
+
+    by_tag = {result.release_tag: result for result in orch.download_results}
+    assert by_tag["v2.8.0-open.2"].is_backfill is False
+    assert by_tag["v2.8.0-open.1"].is_backfill is False
