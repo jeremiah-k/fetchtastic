@@ -159,24 +159,33 @@ def _parse_apk_identity(name: str) -> ApkIdentity | None:
     return ApkIdentity(flavor=flavor, abi=None)
 
 
-def _resolve_character_class_abi(lower: str) -> str | None:
-    """Try to resolve a known ABI from a pattern containing ``[`` via fnmatch."""
+def _resolve_character_class_abis(lower: str) -> list[str]:
+    """Resolve every known ABI matched by a pattern containing ``[``."""
     import fnmatch as _fnmatch
 
     flavor = next((f for f in _SNAPSHOT_APK_FLAVORS if f in lower), None)
     if flavor is None:
-        return None
+        return []
+    matches: list[str] = []
     for known_abi in _SNAPSHOT_APK_ABIS:
         # Check stable alias: app-<flavor>-<abi>-release.apk
         if _fnmatch.fnmatch(f"app-{flavor}-{known_abi}-release.apk", lower):
-            return known_abi
+            matches.append(known_abi)
+            continue
         # Check androidApp stable alias: androidapp-<flavor>-<abi>-release.apk
         if _fnmatch.fnmatch(f"androidapp-{flavor}-{known_abi}-release.apk", lower):
-            return known_abi
+            matches.append(known_abi)
+            continue
         # Check snapshot alias: androidapp-<flavor>-<abi>-debug-<digits>.apk
         if _fnmatch.fnmatch(f"androidapp-{flavor}-{known_abi}-debug-12345.apk", lower):
-            return known_abi
-    return None
+            matches.append(known_abi)
+    return matches
+
+
+def _resolve_character_class_abi(lower: str) -> str | None:
+    """Try to resolve a known ABI from a pattern containing ``[`` via fnmatch."""
+    matches = _resolve_character_class_abis(lower)
+    return matches[0] if matches else None
 
 
 def _matches_generic_apk_patterns(
@@ -197,12 +206,41 @@ def _matches_generic_apk_patterns(
     return matches_selected_patterns(asset_name, expanded_patterns)
 
 
+def _pattern_matches_apk_semantically(
+    asset_name: str, asset_id: ApkIdentity, pattern: str
+) -> bool:
+    """Return whether one raw selected pattern matches an Android APK asset."""
+    pat_id = _parse_apk_identity(pattern)
+    if pat_id is None:
+        return _matches_generic_apk_patterns(
+            asset_name, expand_apk_selected_patterns([pattern])
+        )
+    if pat_id.flavor != asset_id.flavor:
+        return False
+    is_legacy_generic = (
+        pat_id.abi is None
+        and "[" not in pattern
+        and _classify_fdroid_apk_pattern(pattern) == "legacy"
+    )
+    pattern_abi = _ABI_WILDCARD if is_legacy_generic else pat_id.abi
+    asset_abi = asset_id.abi if asset_id.abi is not None else "universal"
+    if "[" in pattern:
+        matched_abis = _resolve_character_class_abis(pattern.lower())
+        if matched_abis:
+            return asset_abi in matched_abis
+    if pattern_abi == _ABI_WILDCARD:
+        return True
+    if pattern_abi is None:
+        return asset_abi == "universal"
+    return asset_abi == pattern_abi
+
+
 def _matches_apk_selection_semantically(
     asset_name: str,
     selected_patterns: list[str],
     expanded_patterns: list[str],
 ) -> bool:
-    """Return whether an Android APK asset matches configured patterns semantically.
+    """Return whether an Android APK asset matches any configured pattern.
 
     Pattern ABI states mirror ``_parse_apk_identity``:
     - Exact ABI (e.g. ``arm64-v8a``) matches only that ABI.
@@ -210,8 +248,11 @@ def _matches_apk_selection_semantically(
     - No ABI (e.g. ``app-google-release.apk``) matches universal only.
     - Malformed character classes fail closed to universal only.
 
-    Assets without an explicit ABI token (for example legacy ``meshtastic.apk``)
-    are treated as universal so they match google release assets.
+    Each raw pattern is evaluated independently and the results are combined
+    with OR semantics, so a generic wildcard and an explicit ABI pattern can
+    both contribute selections. Assets without an explicit ABI token (for
+    example legacy ``meshtastic.apk``) are treated as universal so they match
+    google release assets.
     """
     raw_patterns = [
         pattern.strip()
@@ -221,28 +262,10 @@ def _matches_apk_selection_semantically(
     asset_id = _parse_apk_identity(asset_name)
     if asset_id is None:
         return _matches_generic_apk_patterns(asset_name, expanded_patterns)
-    explicit_abis: dict[str, set[str | None]] = {}
-    for pattern in raw_patterns:
-        pat_id = _parse_apk_identity(pattern)
-        if pat_id is None:
-            continue
-        is_legacy_generic = (
-            pat_id.abi is None
-            and "[" not in pattern
-            and _classify_fdroid_apk_pattern(pattern) == "legacy"
-        )
-        abi = _ABI_WILDCARD if is_legacy_generic else pat_id.abi
-        explicit_abis.setdefault(pat_id.flavor, set()).add(abi)
-    asset_abi = asset_id.abi if asset_id.abi is not None else "universal"
-    abis_for_flavor = explicit_abis.get(asset_id.flavor, set())
-    if _ABI_WILDCARD in abis_for_flavor:
-        return True
-    specific_abis = abis_for_flavor - {None, _ABI_WILDCARD}
-    if specific_abis:
-        return asset_abi in specific_abis
-    if None in abis_for_flavor:
-        return asset_abi == "universal"
-    return _matches_generic_apk_patterns(asset_name, expanded_patterns)
+    return any(
+        _pattern_matches_apk_semantically(asset_name, asset_id, pattern)
+        for pattern in raw_patterns
+    )
 
 
 def is_client_app_asset_name(asset_name: str) -> bool:
@@ -1028,12 +1051,13 @@ class MeshtasticClientAppDownloader(BaseDownloader):
             return _matches_apk_selection_semantically(asset_name, [pattern], expanded)
         return matches_selected_patterns(asset_name, expanded)
 
-    def _find_universal_fallback_asset(
+    def _find_universal_fallback_assets(
         self,
         recognized_assets: list[Asset],
         pattern_id: ApkIdentity,
-    ) -> Asset | None:
-        """Return the first selectable universal asset for the pattern's flavor."""
+    ) -> list[Asset]:
+        """Return selectable universal assets for the pattern's flavor."""
+        fallbacks: list[Asset] = []
         for asset in recognized_assets:
             if not is_android_asset_name(asset.name):
                 continue
@@ -1045,8 +1069,17 @@ class MeshtasticClientAppDownloader(BaseDownloader):
                 continue
             if self._is_excluded(asset.name):
                 continue
-            return asset
-        return None
+            fallbacks.append(asset)
+        return fallbacks
+
+    def _find_universal_fallback_asset(
+        self,
+        recognized_assets: list[Asset],
+        pattern_id: ApkIdentity,
+    ) -> Asset | None:
+        """Return the first selectable universal asset for the pattern's flavor."""
+        fallbacks = self._find_universal_fallback_assets(recognized_assets, pattern_id)
+        return fallbacks[0] if fallbacks else None
 
     def get_selected_assets(self, release: Release) -> list[Asset]:
         """Return recognized release assets selected by config, with fallback.
@@ -1304,8 +1337,10 @@ class MeshtasticClientAppDownloader(BaseDownloader):
         keep_last_beta: bool = False,
     ) -> None:
         try:
-            releases = cached_releases or self.get_releases()
-            if not releases:
+            releases = (
+                cached_releases if cached_releases is not None else self.get_releases()
+            )
+            if self.last_releases_fetch_failed or not releases:
                 return
             self.cleanup_prerelease_directories(
                 cached_releases=releases,
@@ -1314,6 +1349,27 @@ class MeshtasticClientAppDownloader(BaseDownloader):
             )
         except (requests.RequestException, OSError, ValueError, TypeError) as exc:
             logger.error("Error cleaning up old client app versions: %s", exc)
+
+    def _stable_release_sort_key(self, release: Release) -> tuple[Any, ...]:
+        """Sort stable client app releases by semantic version, newest first."""
+        release_tuple = self.version_manager.get_release_tuple(release.tag_name)
+        published_dt = parse_iso_datetime_utc(release.published_at)
+        published_ts = published_dt.timestamp() if published_dt else 0
+        if release_tuple:
+            max_components = 6
+            normalized = tuple(release_tuple[:max_components]) + (0,) * (
+                max_components - len(release_tuple)
+            )
+            return (1, *normalized, published_ts)
+        return (0, 0, 0, 0, 0, 0, published_ts)
+
+    def get_stable_releases_sorted(self, releases: list[Release]) -> list[Release]:
+        """Return stable client app releases ordered by semantic retention order."""
+        stable_releases = [
+            release for release in releases if self._is_client_app_stable(release)
+        ]
+        stable_releases.sort(key=self._stable_release_sort_key, reverse=True)
+        return stable_releases
 
     def cleanup_prerelease_directories(
         self,
@@ -1342,25 +1398,10 @@ class MeshtasticClientAppDownloader(BaseDownloader):
         except (TypeError, ValueError):
             keep_limit = int(DEFAULT_APP_VERSIONS_TO_KEEP)
 
-        def _stable_sort_key(release: Release) -> tuple[Any, ...]:
-            release_tuple = self.version_manager.get_release_tuple(release.tag_name)
-            published_dt = parse_iso_datetime_utc(release.published_at)
-            published_ts = published_dt.timestamp() if published_dt else 0
-            if release_tuple:
-                max_components = 6
-                normalized = tuple(release_tuple[:max_components]) + (0,) * (
-                    max_components - len(release_tuple)
-                )
-                return (1, *normalized, published_ts)
-            return (0, 0, 0, 0, 0, 0, published_ts)
-
         prerelease_releases = self.handle_prereleases(cached_releases)
-        self._reconcile_legacy_prerelease_tracking(prerelease_releases)
-        stable_releases = sorted(
-            [r for r in cached_releases if self._is_client_app_stable(r)],
-            key=_stable_sort_key,
-            reverse=True,
-        )
+        if not self.last_releases_fetch_failed:
+            self._reconcile_legacy_prerelease_tracking(prerelease_releases)
+        stable_releases = self.get_stable_releases_sorted(cached_releases)
         if not stable_releases:
             return
 
@@ -1641,12 +1682,48 @@ class MeshtasticClientAppDownloader(BaseDownloader):
     def get_prerelease_tracking_file(self) -> str:
         return self.cache_manager.get_cache_file_path(self.latest_prerelease_file)
 
-    def update_prerelease_tracking(self, prerelease_tag: str) -> bool:
+    def get_current_tracked_prerelease_tag(self) -> str | None:
+        """Return the completed prerelease tag recorded in the legacy marker."""
+        tracking_file = self.get_prerelease_tracking_file()
+        if not os.path.exists(tracking_file):
+            return None
+        try:
+            data = self.cache_manager.read_json(tracking_file)
+        except (OSError, ValueError, json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        value = data.get("latest_version")
+        return value if isinstance(value, str) and value else None
+
+    def is_prerelease_newer_than(
+        self, prerelease_tag: str, baseline_tag: str | None
+    ) -> bool:
+        """Return whether ``prerelease_tag`` is newer than a fixed baseline."""
+        if not baseline_tag:
+            return True
+        return self.version_manager.compare_versions(prerelease_tag, baseline_tag) > 0
+
+    def _write_prerelease_tracking(
+        self, prerelease_tag: str, *, allow_lower: bool
+    ) -> bool:
         if is_snapshot_tag(prerelease_tag):
             logger.warning(
                 "Rejecting snapshot tag in prerelease tracking: %s", prerelease_tag
             )
             return False
+        if not allow_lower:
+            current = self.get_current_tracked_prerelease_tag()
+            if (
+                current
+                and self.version_manager.compare_versions(prerelease_tag, current) < 0
+            ):
+                logger.debug(
+                    "Preserving higher tracked client app prerelease %s over %s",
+                    current,
+                    prerelease_tag,
+                )
+                return True
         metadata = self.version_manager.get_prerelease_metadata_from_version(
             prerelease_tag
         )
@@ -1663,27 +1740,29 @@ class MeshtasticClientAppDownloader(BaseDownloader):
             },
         )
 
+    def update_prerelease_tracking(self, prerelease_tag: str) -> bool:
+        """Record a successfully downloaded prerelease without lowering the marker."""
+        return self._write_prerelease_tracking(prerelease_tag, allow_lower=False)
+
     def should_download_prerelease(self, prerelease_tag: str) -> bool:
         if not self.config.get("CHECK_APP_PRERELEASES", False):
             return False
-        tracking_file = self.get_prerelease_tracking_file()
-        if os.path.exists(tracking_file):
-            try:
-                data = self.cache_manager.read_json(tracking_file) or {}
-                current = data.get("latest_version")
-                if current:
-                    return (
-                        self.version_manager.compare_versions(prerelease_tag, current)
-                        > 0
-                    )
-            except (OSError, ValueError, json.JSONDecodeError, TypeError):
-                return True
+        current = self.get_current_tracked_prerelease_tag()
+        if current:
+            return self.is_prerelease_newer_than(prerelease_tag, current)
         return True
 
     def _reconcile_legacy_prerelease_tracking(
         self, active_prereleases: list[Release]
     ) -> None:
-        """Remove or reconcile the legacy latest client-app prerelease file."""
+        """Remove or reconcile the legacy latest client-app prerelease file.
+
+        Availability alone never advances the completion marker: a stale marker
+        is only replaced with an active prerelease that is complete locally. If
+        active prereleases exist but none completed, the previous marker is
+        preserved so the next successful download remains eligible for its
+        completion notification.
+        """
         if not self.config.get("CHECK_APP_PRERELEASES", False):
             return
         tracking_file = self.get_prerelease_tracking_file()
@@ -1715,16 +1794,22 @@ class MeshtasticClientAppDownloader(BaseDownloader):
         }
         if not active_tags:
             return
-        current_tag: str | None = None
-        try:
-            data = self.cache_manager.read_json(tracking_file)
-            if isinstance(data, dict):
-                value = data.get("latest_version")
-                if isinstance(value, str):
-                    current_tag = value
-        except (OSError, ValueError, json.JSONDecodeError, TypeError):
-            current_tag = None
+        current_tag = self.get_current_tracked_prerelease_tag()
         if current_tag in active_tags:
+            return
+
+        completed_active: list[Release] = []
+        for release in active_prereleases:
+            try:
+                if self.is_release_complete(release):
+                    completed_active.append(release)
+            except (requests.RequestException, OSError, ValueError, TypeError):
+                continue
+        if not completed_active:
+            logger.debug(
+                "Preserving client app prerelease tracking file; no active "
+                "prerelease is complete locally"
+            )
             return
 
         def _active_sort_key(release: Release) -> tuple[str, str]:
@@ -1735,10 +1820,10 @@ class MeshtasticClientAppDownloader(BaseDownloader):
                 tag if isinstance(tag, str) else "",
             )
 
-        newest_tag = max(active_prereleases, key=_active_sort_key).tag_name
+        newest_tag = max(completed_active, key=_active_sort_key).tag_name
         if not isinstance(newest_tag, str) or not newest_tag:
             return
-        if self.update_prerelease_tracking(newest_tag):
+        if self._write_prerelease_tracking(newest_tag, allow_lower=True):
             logger.warning(
                 "Reconciled client app prerelease tracking file from %s to %s",
                 current_tag or "<unreadable>",
@@ -1758,7 +1843,17 @@ class MeshtasticClientAppDownloader(BaseDownloader):
         tracking_dir = os.path.dirname(self.get_prerelease_tracking_file())
         if not os.path.exists(tracking_dir):
             return
-        current_releases = cached_releases or self.get_releases(limit=10)
+        current_releases = (
+            cached_releases
+            if cached_releases is not None
+            else self.get_releases(limit=10)
+        )
+        if self.last_releases_fetch_failed:
+            logger.warning(
+                "Skipping client app prerelease tracking maintenance: release "
+                "discovery failed"
+            )
+            return
         active_prereleases = self.handle_prereleases(current_releases)
         prerelease_manager = PrereleaseHistoryManager()
         current_tracking_data = [
@@ -1953,11 +2048,13 @@ class MeshtasticClientAppDownloader(BaseDownloader):
             return []
         semantic_candidates = 0
         excluded_candidates = 0
+        recognized_assets: list[Asset] = []
         selected: list[Asset] = []
         for asset in self.get_assets(release):
             vc = self.parse_snapshot_version_code(asset.name)
             if vc is None or vc != chosen_vc:
                 continue
+            recognized_assets.append(asset)
             # Check semantic match FIRST, then exclusion — so the exclusion
             # warning only fires for assets that would actually have been selected.
             if not self._matches_snapshot_semantically(asset.name):
@@ -1967,13 +2064,72 @@ class MeshtasticClientAppDownloader(BaseDownloader):
                 excluded_candidates += 1
                 continue
             selected.append(asset)
-        if semantic_candidates > 0 and excluded_candidates == semantic_candidates:
+        selected = self._apply_snapshot_universal_fallback(
+            release, recognized_assets, selected
+        )
+        if (
+            not selected
+            and semantic_candidates > 0
+            and excluded_candidates == semantic_candidates
+        ):
             logger.warning(
                 "All snapshot assets for versionCode %s were removed by exclusion "
                 "patterns (e.g. EXCLUDE_PATTERNS contains '*debug*'). "
                 "Snapshot debug builds all contain 'debug' in the filename.",
                 chosen_vc,
             )
+        return selected
+
+    def _apply_snapshot_universal_fallback(
+        self,
+        release: Release,
+        recognized_assets: list[Asset],
+        selected: list[Asset],
+    ) -> list[Asset]:
+        """Apply exclusion-aware universal fallback to snapshot APK selection."""
+        raw_selected = self.config.get("SELECTED_APP_ASSETS")
+        if not raw_selected or raw_selected == ["*"]:
+            return selected
+        raw_patterns = [raw_selected] if isinstance(raw_selected, str) else raw_selected
+        selected_names = {asset.name for asset in selected}
+        android_assets = [
+            asset for asset in recognized_assets if is_android_asset_name(asset.name)
+        ]
+        for raw_pattern in raw_patterns:
+            if not isinstance(raw_pattern, str):
+                continue
+            pattern = raw_pattern.strip()
+            if not pattern:
+                continue
+            pattern_id = _parse_apk_identity(pattern)
+            if (
+                pattern_id is None
+                or pattern_id.abi is None
+                or pattern_id.abi in (_ABI_WILDCARD, "universal")
+            ):
+                continue
+            if any(
+                self._pattern_matches_recognized_asset(pattern, asset)
+                for asset in android_assets
+            ):
+                continue
+            for fallback in self._find_universal_fallback_assets(
+                android_assets, pattern_id
+            ):
+                if fallback.name in selected_names:
+                    continue
+                logger.warning(
+                    "Selected client app pattern %s targets ABI %s for flavor %s "
+                    "but matches no snapshot asset in release %s; falling back to "
+                    "universal asset %s",
+                    pattern,
+                    pattern_id.abi,
+                    pattern_id.flavor,
+                    release.tag_name,
+                    fallback.name,
+                )
+                selected.append(fallback)
+                selected_names.add(fallback.name)
         return selected
 
     def _matches_snapshot_semantically(self, asset_name: str) -> bool:

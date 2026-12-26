@@ -112,9 +112,14 @@ def test_manage_removes_stale_legacy_tracking_without_active_prereleases(
     )
 
 
-def test_cleanup_reconciles_stale_legacy_tracking_to_newest_active_prerelease(
-    downloader,
+def test_cleanup_reconciles_stale_legacy_tracking_to_newest_completed_active_prerelease(
+    downloader, mocker
 ):
+    mocker.patch.object(
+        downloader,
+        "is_release_complete",
+        side_effect=lambda release: release.tag_name == "v2.8.0-closed.8",
+    )
     path = _write_legacy_tracking(downloader, {"latest_version": "v2.8.6-closed.1"})
     downloader.cleanup_prerelease_directories(cached_releases=_active_releases())
     assert path.exists()
@@ -123,15 +128,63 @@ def test_cleanup_reconciles_stale_legacy_tracking_to_newest_active_prerelease(
     assert data["file_type"] == "client_app_prerelease"
 
 
-def test_manage_reconciles_stale_legacy_tracking_to_newest_active_prerelease(
-    downloader,
+def test_manage_reconciles_stale_legacy_tracking_to_newest_completed_active_prerelease(
+    downloader, mocker
 ):
+    mocker.patch.object(
+        downloader,
+        "is_release_complete",
+        side_effect=lambda release: release.tag_name == "v2.8.0-closed.8",
+    )
     path = _write_legacy_tracking(downloader, {"latest_version": "v2.8.6-closed.1"})
     downloader.manage_prerelease_tracking_files(cached_releases=_active_releases())
     assert path.exists()
     data = _read_legacy_tracking(downloader)
     assert data["latest_version"] == "v2.8.0-closed.8"
     assert data["file_type"] == "client_app_prerelease"
+
+
+def test_cleanup_preserves_stale_legacy_tracking_when_active_incomplete(
+    downloader, mocker
+):
+    mocker.patch.object(downloader, "is_release_complete", return_value=False)
+    original = {"latest_version": "v2.8.6-closed.1"}
+    _write_legacy_tracking(downloader, original)
+    downloader.cleanup_prerelease_directories(cached_releases=_active_releases())
+    assert _read_legacy_tracking(downloader) == original
+
+
+def test_manage_preserves_stale_legacy_tracking_when_active_incomplete(
+    downloader, mocker
+):
+    mocker.patch.object(downloader, "is_release_complete", return_value=False)
+    original = {"latest_version": "v2.8.6-closed.1"}
+    _write_legacy_tracking(downloader, original)
+    downloader.manage_prerelease_tracking_files(cached_releases=_active_releases())
+    assert _read_legacy_tracking(downloader) == original
+
+
+def test_manage_preserves_legacy_tracking_when_discovery_fails(downloader, mocker):
+    original = {"latest_version": "v2.8.6-closed.1"}
+    _write_legacy_tracking(downloader, original)
+
+    def _fail_fetch(limit=None):
+        downloader.last_releases_fetch_failed = True
+        return []
+
+    mocker.patch.object(downloader, "get_releases", side_effect=_fail_fetch)
+    downloader.manage_prerelease_tracking_files()
+    assert _read_legacy_tracking(downloader) == original
+
+
+def test_update_tracking_does_not_lower_completed_marker(downloader):
+    path = _write_legacy_tracking(downloader, {"latest_version": "v2.8.0-open.2"})
+    assert downloader.update_prerelease_tracking("v2.8.0-closed.8") is True
+    assert _read_legacy_tracking(downloader)["latest_version"] == "v2.8.0-open.2"
+
+    assert downloader.update_prerelease_tracking("v2.8.0-open.3") is True
+    assert path.exists()
+    assert _read_legacy_tracking(downloader)["latest_version"] == "v2.8.0-open.3"
 
 
 def test_legacy_tracking_kept_when_tag_is_in_active_set(downloader):
@@ -176,3 +229,34 @@ def test_missing_legacy_tracking_file_is_noop(downloader):
 
     downloader.manage_prerelease_tracking_files(cached_releases=_active_releases())
     assert not path.exists()
+
+
+def test_cleanup_preserves_legacy_tracking_when_discovery_failed(downloader, mocker):
+    mocker.patch.object(downloader, "is_release_complete", return_value=True)
+    original = {"latest_version": "v2.8.6-closed.1"}
+    _write_legacy_tracking(downloader, original)
+    downloader.last_releases_fetch_failed = True
+    downloader.cleanup_prerelease_directories(cached_releases=_active_releases())
+    assert _read_legacy_tracking(downloader) == original
+
+
+def test_cleanup_skips_failed_cached_release_list_without_refetching(
+    downloader, mocker
+):
+    original = {"latest_version": "v2.8.6-closed.1"}
+    _write_legacy_tracking(downloader, original)
+    downloader.last_releases_fetch_failed = True
+    get_releases = mocker.patch.object(
+        downloader, "get_releases", side_effect=AssertionError("must not refetch")
+    )
+    downloader.cleanup_old_versions(2, cached_releases=[])
+    assert get_releases.call_count == 0
+    assert _read_legacy_tracking(downloader) == original
+
+
+def test_manage_preserves_tracking_for_failed_cached_release_list(downloader):
+    original = {"latest_version": "v2.8.6-closed.1"}
+    _write_legacy_tracking(downloader, original)
+    downloader.last_releases_fetch_failed = True
+    downloader.manage_prerelease_tracking_files(cached_releases=[])
+    assert _read_legacy_tracking(downloader) == original

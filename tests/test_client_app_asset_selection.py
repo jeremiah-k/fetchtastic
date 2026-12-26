@@ -585,3 +585,147 @@ def test_desktop_selection_remains_unaffected(make_downloader, tmp_path):
     )
     assert desktop.should_download_asset("Meshtastic.Desktop-2.8.3.dmg") is True
     assert desktop.should_download_asset("app-foss-universal-release.apk") is False
+
+
+def test_stable_selection_patterns_use_union_semantics(make_downloader):
+    """Multiple configured patterns must combine matches with OR semantics."""
+    dl = make_downloader(["app-google-release.apk", "app-google-arm64-v8a-release.apk"])
+    release = _make_release(
+        "app-google-universal-release.apk",
+        "app-google-arm64-v8a-release.apk",
+        "app-google-armeabi-v7a-release.apk",
+    )
+    assert [asset.name for asset in dl.get_selected_assets(release)] == [
+        "app-google-universal-release.apk",
+        "app-google-arm64-v8a-release.apk",
+    ]
+
+    wildcard = make_downloader(["*.apk", "app-foss-arm64-v8a-release.apk"])
+    wildcard_release = _make_release(
+        "app-foss-universal-release.apk",
+        "app-foss-arm64-v8a-release.apk",
+        "app-foss-armeabi-v7a-release.apk",
+    )
+    assert [asset.name for asset in wildcard.get_selected_assets(wildcard_release)] == [
+        "app-foss-universal-release.apk",
+        "app-foss-arm64-v8a-release.apk",
+        "app-foss-armeabi-v7a-release.apk",
+    ]
+
+
+def test_snapshot_selection_patterns_use_union_semantics(make_downloader):
+    """Snapshot APK matching must also combine patterns with OR semantics."""
+    dl = make_downloader(["*.apk", "app-foss-arm64-v8a-release.apk"])
+    release = Release(
+        tag_name="snapshot",
+        prerelease=True,
+        assets=[
+            Asset(
+                name="androidApp-foss-universal-debug-100.apk",
+                download_url="https://example.invalid/universal.apk",
+                size=4,
+            ),
+            Asset(
+                name="androidApp-foss-arm64-v8a-debug-100.apk",
+                download_url="https://example.invalid/arm64.apk",
+                size=4,
+            ),
+        ],
+    )
+    assert [asset.name for asset in dl.get_selected_snapshot_assets(release)] == [
+        "androidApp-foss-universal-debug-100.apk",
+        "androidApp-foss-arm64-v8a-debug-100.apk",
+    ]
+
+
+def test_snapshot_split_pattern_uses_universal_fallback(make_downloader, caplog):
+    """A missing snapshot ABI falls back to the same-flavor universal APK."""
+    dl = make_downloader(["app-fdroid-arm64-v8a-release.apk"])
+    release = Release(
+        tag_name="snapshot",
+        prerelease=True,
+        assets=[
+            Asset(
+                name="androidApp-foss-universal-debug-100.apk",
+                download_url="https://example.invalid/universal.apk",
+                size=4,
+            )
+        ],
+    )
+    with caplog.at_level(logging.WARNING):
+        selected = dl.get_selected_snapshot_assets(release)
+    assert [asset.name for asset in selected] == [
+        "androidApp-foss-universal-debug-100.apk"
+    ]
+    messages = " | ".join(record.getMessage() for record in caplog.records)
+    assert "app-fdroid-arm64-v8a-release.apk" in messages
+    assert "arm64-v8a" in messages
+    assert "universal" in messages.lower()
+
+
+@pytest.mark.parametrize("exclude", ["*universal*", "*foss*"])
+def test_snapshot_universal_fallback_honors_exclusions(make_downloader, exclude):
+    """Excluded universal assets are not added by snapshot fallback."""
+    dl = make_downloader(
+        ["app-fdroid-arm64-v8a-release.apk"],
+        excludes=[exclude],
+    )
+    release = Release(
+        tag_name="snapshot",
+        prerelease=True,
+        assets=[
+            Asset(
+                name="androidApp-foss-universal-debug-100.apk",
+                download_url="https://example.invalid/universal.apk",
+                size=4,
+            )
+        ],
+    )
+    assert dl.get_selected_snapshot_assets(release) == []
+
+
+def test_stable_character_class_pattern_matches_multiple_abis(make_downloader):
+    """A character class matching several ABIs must not narrow to the first one."""
+    dl = make_downloader(["app-foss-[au]*-release.apk"])
+    assets = [
+        "app-foss-arm64-v8a-release.apk",
+        "app-foss-armeabi-v7a-release.apk",
+        "app-foss-universal-release.apk",
+    ]
+    for asset_name in assets:
+        assert dl.should_download_asset(asset_name) is True
+    assert dl.should_download_asset("app-google-arm64-v8a-release.apk") is False
+    release = _make_release(*assets, "app-google-arm64-v8a-release.apk")
+    assert [asset.name for asset in dl.get_selected_assets(release)] == assets
+
+
+def test_snapshot_fallback_selection_suppresses_all_excluded_warning(
+    make_downloader, caplog
+):
+    """Fallback selections count as selected for the all-excluded warning."""
+    dl = make_downloader(
+        ["app-google-universal-release.apk", "app-foss-arm64-v8a-release.apk"],
+        excludes=["*google*"],
+    )
+    release = Release(
+        tag_name="snapshot",
+        prerelease=True,
+        assets=[
+            Asset(
+                name="androidApp-google-universal-debug-100.apk",
+                download_url="https://example.invalid/google.apk",
+                size=4,
+            ),
+            Asset(
+                name="androidApp-foss-universal-debug-100.apk",
+                download_url="https://example.invalid/foss.apk",
+                size=4,
+            ),
+        ],
+    )
+    with caplog.at_level(logging.WARNING):
+        selected = dl.get_selected_snapshot_assets(release)
+    assert [asset.name for asset in selected] == [
+        "androidApp-foss-universal-debug-100.apk"
+    ]
+    assert "removed by exclusion" not in caplog.text
