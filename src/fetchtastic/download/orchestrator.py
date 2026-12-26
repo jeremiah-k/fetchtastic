@@ -76,7 +76,7 @@ from .client_app import (
 )
 from .files import _safe_rmtree
 from .firmware import FirmwareReleaseDownloader
-from .interfaces import DownloadResult, Release
+from .interfaces import Asset, DownloadResult, Release
 from .prerelease_history import PrereleaseHistoryManager
 from .run_lock import RunLock, RunLockAcquireResult, get_run_lock_path
 from .version import VersionManager, is_prerelease_directory
@@ -216,6 +216,14 @@ class DownloadOrchestrator:
         # Run-scoped selected set: reset at start of _process_firmware_downloads()
         self.firmware_releases_selected: Optional[List[Release]] = None
         self._client_app_downloads_processed = False
+        # Run-scoped client-app tracking outcome: the latest stable release
+        # that is either already complete on disk or fully downloaded this
+        # run. ``client_app_run_processed`` records that a client-app
+        # processing run happened so update_version_tracking() can leave
+        # existing tracking untouched when the run had no successful stable
+        # release (a skipped, unmatched release is never a latest release).
+        self.latest_client_app_tag: Optional[str] = None
+        self.client_app_run_processed: bool = False
         self.wifi_skipped: bool = False
         self.available_new_firmware_versions: List[str] = []
         self.available_new_client_app_versions: List[str] = []
@@ -247,6 +255,52 @@ class DownloadOrchestrator:
         if is_snapshot_tag(tag_name):
             return False
         return not self._is_client_app_prerelease_release(release)
+
+    def _client_app_downloader_class_provides(self, method_name: str) -> bool:
+        """
+        Return whether the downloader's *class* defines ``method_name``.
+
+        The check deliberately targets the class instead of the instance so an
+        unconfigured Mock (which fabricates any attribute) cannot enable the
+        new selection API; Mock-based orchestrator tests keep their legacy
+        ``get_assets``/``should_download_asset`` behavior until the real
+        downloader class ships the methods.
+        """
+        return callable(getattr(type(self.client_app_downloader), method_name, None))
+
+    def _get_selected_client_app_assets(self, release: Release) -> List[Asset]:
+        """
+        Return the assets selected for download from a client app release.
+
+        Prefers the downloader's own ``get_selected_assets`` when its class
+        provides it and otherwise falls back to the legacy
+        ``get_assets`` + ``should_download_asset`` filtering.
+        """
+        if self._client_app_downloader_class_provides("get_selected_assets"):
+            return list(self.client_app_downloader.get_selected_assets(release))
+        return [
+            asset
+            for asset in self.client_app_downloader.get_assets(release)
+            if self.client_app_downloader.should_download_asset(asset.name)
+        ]
+
+    def _describe_unmatched_client_app_selection(
+        self, release: Release
+    ) -> Optional[str]:
+        """
+        Describe unmatched client app selection patterns for a release, when supported.
+
+        Returns:
+            Optional[str]: The downloader's unmatched-selection description, or None when its class does not provide ``describe_unmatched_client_app_selection`` or every selected pattern matched.
+        """
+        if not self._client_app_downloader_class_provides(
+            "describe_unmatched_client_app_selection"
+        ):
+            return None
+        description = (
+            self.client_app_downloader.describe_unmatched_client_app_selection(release)
+        )
+        return description or None
 
     def run_download_pipeline(
         self,
@@ -286,6 +340,8 @@ class DownloadOrchestrator:
         self.available_new_firmware_versions = []
         self.available_new_client_app_versions = []
         self._client_app_downloads_processed = False
+        self.latest_client_app_tag = None
+        self.client_app_run_processed = False
         self.release_check_failed = False
         self.pipeline_lock_skipped = False
 
@@ -660,6 +716,9 @@ class DownloadOrchestrator:
                 logger.info("Client app downloads are disabled in configuration")
                 return
 
+            # A client-app processing run happened: update_version_tracking()
+            # must follow the run-scoped outcome instead of release list order.
+            self.client_app_run_processed = True
             self.client_app_downloader.migrate_legacy_layout()
             snapshots_enabled = coerce_bool(
                 self.config.get("CHECK_APP_SNAPSHOTS", False)
@@ -703,15 +762,21 @@ class DownloadOrchestrator:
             stable_releases = [
                 r for r in app_releases if self._is_client_app_stable_release(r)
             ]
-            releases_to_process = stable_releases[:keep_count]
-            releases_to_process = [
-                r
-                for r in releases_to_process
-                if any(
-                    self.client_app_downloader.should_download_asset(a.name)
-                    for a in self.client_app_downloader.get_assets(r)
-                )
-            ]
+            releases_to_process = []
+            for release in stable_releases[:keep_count]:
+                if not self._get_selected_client_app_assets(release):
+                    unmatched_selection = self._describe_unmatched_client_app_selection(
+                        release
+                    )
+                    if unmatched_selection:
+                        logger.warning(
+                            "Client app selection failure for release %s: %s; "
+                            "skipping release",
+                            release.tag_name,
+                            unmatched_selection,
+                        )
+                    continue
+                releases_to_process.append(release)
 
             for release in releases_to_process:
                 self.client_app_downloader.ensure_release_notes(release)
@@ -752,8 +817,13 @@ class DownloadOrchestrator:
             latest_successful_stable = self._select_latest_successful_release(
                 successful_stable_releases
             )
-            if latest_successful_stable is not None and callable(update_pointer):
-                update_pointer(latest_successful_stable)
+            if latest_successful_stable is not None:
+                # Run-scoped outcome for update_version_tracking(): only a
+                # completed or fully downloaded stable release may advance
+                # tracking.
+                self.latest_client_app_tag = latest_successful_stable.tag_name
+                if callable(update_pointer):
+                    update_pointer(latest_successful_stable)
 
             logger.info("Checking for client app prereleases...")
             prereleases = self.client_app_downloader.handle_prereleases(app_releases)
@@ -762,17 +832,29 @@ class DownloadOrchestrator:
                 is_newer = self.client_app_downloader.should_download_prerelease(
                     prerelease.tag_name
                 )
-                selected_assets = [
-                    asset
-                    for asset in self.client_app_downloader.get_assets(prerelease)
-                    if self.client_app_downloader.should_download_asset(asset.name)
-                ]
+                selected_assets = self._get_selected_client_app_assets(prerelease)
+                unmatched_selection = self._describe_unmatched_client_app_selection(
+                    prerelease
+                )
                 if not selected_assets:
-                    logger.debug(
-                        "Skipping client app prerelease %s because no selected assets matched",
-                        prerelease.tag_name,
-                    )
+                    if unmatched_selection:
+                        logger.warning(
+                            "Client app selection failure for prerelease %s: %s",
+                            prerelease.tag_name,
+                            unmatched_selection,
+                        )
+                    else:
+                        logger.debug(
+                            "Skipping client app prerelease %s because no selected assets matched",
+                            prerelease.tag_name,
+                        )
                     continue
+                if unmatched_selection:
+                    logger.warning(
+                        "Client app selection failure for prerelease %s: %s",
+                        prerelease.tag_name,
+                        unmatched_selection,
+                    )
                 if not is_newer:
                     needs_backfill = not self.client_app_downloader.is_release_complete(
                         prerelease
@@ -791,9 +873,16 @@ class DownloadOrchestrator:
                         continue
 
                 self.client_app_downloader.ensure_release_notes(prerelease)
+                # Reaching the download path with ``is_newer`` False means this
+                # is a backfill of an older, already-tracked prerelease: flag
+                # the results so reporting keeps the tag out of notification
+                # content while the download itself still counts.
+                is_backfill = not is_newer
                 prerelease_results: list[DownloadResult] = []
                 for asset in selected_assets:
                     result = self.client_app_downloader.download_app(prerelease, asset)
+                    if is_backfill:
+                        result.is_backfill = True
                     if result.success and not result.was_skipped:
                         any_app_downloaded = True
                     prerelease_results.append(result)
@@ -1749,17 +1838,29 @@ class DownloadOrchestrator:
         """
         attempted_results: list[DownloadResult] = []
         try:
-            selected_assets = [
-                asset
-                for asset in self.client_app_downloader.get_assets(release)
-                if self.client_app_downloader.should_download_asset(asset.name)
-            ]
+            selected_assets = self._get_selected_client_app_assets(release)
+            unmatched_selection = self._describe_unmatched_client_app_selection(release)
             if not selected_assets:
-                logger.debug(
-                    "Skipping client app release %s because no selected assets matched",
-                    release.tag_name,
-                )
+                if unmatched_selection:
+                    logger.warning(
+                        "Client app selection failure for release %s: %s",
+                        release.tag_name,
+                        unmatched_selection,
+                    )
+                else:
+                    logger.debug(
+                        "Skipping client app release %s because no selected assets matched",
+                        release.tag_name,
+                    )
                 return False
+            if unmatched_selection:
+                # Specific patterns are unmatched but a universal fallback
+                # produced assets: warn and download anyway, counting success.
+                logger.warning(
+                    "Client app selection failure for release %s: %s",
+                    release.tag_name,
+                    unmatched_selection,
+                )
 
             for asset in selected_assets:
                 result = self.client_app_downloader.download_app(release, asset)
@@ -3170,13 +3271,13 @@ class DownloadOrchestrator:
         firmware_nightly = self._get_latest_firmware_nightly_build_id()
 
         app_releases = self._ensure_client_app_releases()
-        latest_app_release = next(
-            (
-                release.tag_name
-                for release in app_releases
-                if self._is_client_app_stable_release(release)
-            ),
-            None,
+        # Display the semantic-max stable release, not the raw API-order head:
+        # GitHub list order is publish order and may not be the highest version.
+        latest_stable_app = self._select_latest_successful_release(
+            [r for r in app_releases if self._is_client_app_stable_release(r)]
+        )
+        latest_app_release = (
+            latest_stable_app.tag_name if latest_stable_app is not None else None
         )
         latest_app_prerelease = (
             self.client_app_downloader.get_latest_prerelease_tag(app_releases)
@@ -3213,6 +3314,8 @@ class DownloadOrchestrator:
         Refresh recorded latest release tags for client app and firmware and update prerelease tracking.
 
         If per-run release caches are present, uses them; otherwise fetches the most recent release for each artifact and updates the corresponding downloader's latest release tag. Invokes prerelease tracking refresh and logs an error if the update fails.
+
+        For client apps, a run-scoped outcome from this run's processing wins: the latest successful/completed stable release is recorded, and a processing run with no successful stable release leaves existing tracking unchanged. Without such an outcome, the semantic-max stable release is recorded instead of the API-order list head.
         """
         try:
             # Use cached releases if available
@@ -3220,18 +3323,25 @@ class DownloadOrchestrator:
             firmware_releases = self._ensure_firmware_releases()
 
             # Update tracking
-            latest_app_release = next(
-                (
-                    release
-                    for release in app_releases
-                    if self._is_client_app_stable_release(release)
-                ),
-                None,
-            )
-            if latest_app_release:
-                self.client_app_downloader.update_latest_release_tag(
-                    latest_app_release.tag_name
+            if self.client_app_run_processed:
+                # Only a run-scoped successful/completed stable outcome may
+                # move tracking. A processing run without one (e.g. the newest
+                # release was skipped for unmatched selection) must leave the
+                # existing tracking unchanged.
+                latest_app_tag = self.latest_client_app_tag
+            else:
+                # Direct call without a processing run: record the semantic
+                # max stable release instead of the API-order list head.
+                latest_stable_app = self._select_latest_successful_release(
+                    [r for r in app_releases if self._is_client_app_stable_release(r)]
                 )
+                latest_app_tag = (
+                    latest_stable_app.tag_name
+                    if latest_stable_app is not None
+                    else None
+                )
+            if latest_app_tag:
+                self.client_app_downloader.update_latest_release_tag(latest_app_tag)
             if firmware_releases:
                 # Track the same release the download pass targets: highest
                 # version, preferring non-revoked releases. The raw list head

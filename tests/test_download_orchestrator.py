@@ -853,6 +853,9 @@ class TestDownloadOrchestrator:
         orchestrator.version_manager.get_release_tuple.side_effect = lambda tag: {
             "v2.7.21": (2, 7, 21),
             "v2.7.20": (2, 7, 20),
+            # Client-app tracking now also parses release tuples via
+            # _select_latest_successful_release.
+            "v2.7.11": (2, 7, 11),
         }[tag]
         orchestrator.firmware_downloader.is_release_revoked.side_effect = (
             lambda release: release is revoked

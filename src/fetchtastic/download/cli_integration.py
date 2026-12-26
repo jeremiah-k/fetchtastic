@@ -989,6 +989,15 @@ class DownloadCLIIntegration:
             tag = result.release_tag
             if not tag or getattr(result, "was_skipped", False):
                 continue
+            # ``is True`` keeps MagicMock-based test doubles (auto-truthy
+            # attributes) and plain objects without the flag in the report.
+            if getattr(result, "is_backfill", False) is True:
+                # A backfilled older, already-tracked prerelease is not a
+                # newly available version: keep its tag out of the report
+                # lists and notification content. The result itself stays in
+                # the orchestrator's download results, so summaries and logs
+                # still count it.
+                continue
             kind = result.file_type
             if kind in CLIENT_APP_FILE_TYPES | ANDROID_FILE_TYPES | DESKTOP_FILE_TYPES:
                 prerelease = kind in {

@@ -150,6 +150,8 @@ class DownloadResult:
 
     was_skipped: bool = False
     """Whether this result represents a skip (already complete) rather than a new download."""
+    is_backfill: bool = False
+    """Whether this result backfills an older, already-tracked prerelease (not a newly available version)."""
 
 
 class DownloadTask(ABC):
