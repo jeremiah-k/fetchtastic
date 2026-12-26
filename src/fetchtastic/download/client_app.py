@@ -1354,6 +1354,8 @@ class MeshtasticClientAppDownloader(BaseDownloader):
                 return (1, *normalized, published_ts)
             return (0, 0, 0, 0, 0, 0, published_ts)
 
+        prerelease_releases = self.handle_prereleases(cached_releases)
+        self._reconcile_legacy_prerelease_tracking(prerelease_releases)
         stable_releases = sorted(
             [r for r in cached_releases if self._is_client_app_stable(r)],
             key=_stable_sort_key,
@@ -1361,7 +1363,6 @@ class MeshtasticClientAppDownloader(BaseDownloader):
         )
         if not stable_releases:
             return
-        prerelease_releases = self.handle_prereleases(cached_releases)
 
         def _safe_tags(releases: list[Release], label: str) -> set[str]:
             tags: set[str] = set()
@@ -1679,6 +1680,76 @@ class MeshtasticClientAppDownloader(BaseDownloader):
                 return True
         return True
 
+    def _reconcile_legacy_prerelease_tracking(
+        self, active_prereleases: list[Release]
+    ) -> None:
+        """Remove or reconcile the legacy latest client-app prerelease file."""
+        if not self.config.get("CHECK_APP_PRERELEASES", False):
+            return
+        tracking_file = self.get_prerelease_tracking_file()
+        if not active_prereleases:
+            if not os.path.lexists(tracking_file):
+                return
+            try:
+                os.remove(tracking_file)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove stale client app prerelease tracking file %s: %s",
+                    os.path.basename(tracking_file),
+                    exc,
+                )
+                return
+            logger.warning(
+                "Removed stale client app prerelease tracking file: %s",
+                os.path.basename(tracking_file),
+            )
+            return
+        if not os.path.lexists(tracking_file):
+            return
+        active_tags = {
+            tag
+            for release in active_prereleases
+            if isinstance((tag := getattr(release, "tag_name", None)), str) and tag
+        }
+        if not active_tags:
+            return
+        current_tag: str | None = None
+        try:
+            data = self.cache_manager.read_json(tracking_file)
+            if isinstance(data, dict):
+                value = data.get("latest_version")
+                if isinstance(value, str):
+                    current_tag = value
+        except (OSError, ValueError, json.JSONDecodeError, TypeError):
+            current_tag = None
+        if current_tag in active_tags:
+            return
+
+        def _active_sort_key(release: Release) -> tuple[str, str]:
+            published = getattr(release, "published_at", None)
+            tag = getattr(release, "tag_name", None)
+            return (
+                published if isinstance(published, str) else "",
+                tag if isinstance(tag, str) else "",
+            )
+
+        newest_tag = max(active_prereleases, key=_active_sort_key).tag_name
+        if not isinstance(newest_tag, str) or not newest_tag:
+            return
+        if self.update_prerelease_tracking(newest_tag):
+            logger.warning(
+                "Reconciled client app prerelease tracking file from %s to %s",
+                current_tag or "<unreadable>",
+                newest_tag,
+            )
+        else:
+            logger.warning(
+                "Failed to reconcile client app prerelease tracking file to %s",
+                newest_tag,
+            )
+
     def manage_prerelease_tracking_files(
         self, cached_releases: list[Release] | None = None
     ) -> None:
@@ -1688,6 +1759,7 @@ class MeshtasticClientAppDownloader(BaseDownloader):
         if not os.path.exists(tracking_dir):
             return
         current_releases = cached_releases or self.get_releases(limit=10)
+        active_prereleases = self.handle_prereleases(current_releases)
         prerelease_manager = PrereleaseHistoryManager()
         current_tracking_data = [
             prerelease_manager.create_prerelease_tracking_data(
@@ -1701,11 +1773,12 @@ class MeshtasticClientAppDownloader(BaseDownloader):
                     release.tag_name
                 ).get("commit_hash", ""),
             )
-            for release in self.handle_prereleases(current_releases)
+            for release in active_prereleases
         ]
         prerelease_manager.manage_prerelease_tracking_files(
             tracking_dir, current_tracking_data, self.cache_manager
         )
+        self._reconcile_legacy_prerelease_tracking(active_prereleases)
 
     def validate_extraction_patterns(
         self, patterns: list[str], exclude_patterns: list[str]
