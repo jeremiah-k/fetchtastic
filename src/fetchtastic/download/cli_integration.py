@@ -161,8 +161,16 @@ class DownloadCLIIntegration:
                 raise OSError("Failed to clear downloader caches for force refresh")
             success_results, _failed_results = orchestrator.run_download_pipeline()
             report = self._collect_download_report(success_results, tracked_versions)
-            orchestrator.cleanup_old_versions()
-            orchestrator.update_version_tracking()
+            if getattr(orchestrator, "pipeline_lock_skipped", False) is not True:
+                maintenance_lock = getattr(type(orchestrator), "maintenance_lock", None)
+                if callable(maintenance_lock):
+                    with orchestrator.maintenance_lock() as acquired:
+                        if acquired:
+                            orchestrator.cleanup_old_versions()
+                            orchestrator.update_version_tracking()
+                else:
+                    orchestrator.cleanup_old_versions()
+                    orchestrator.update_version_tracking()
             latest = orchestrator.get_latest_versions()
             return report._replace(
                 failed_downloads=self.get_failed_downloads(),
@@ -627,6 +635,21 @@ class DownloadCLIIntegration:
             else []
         )
 
+        backfill_tags: set[str] = set()
+        if self.orchestrator is not None:
+            results = getattr(self.orchestrator, "download_results", [])
+            if isinstance(results, (list, tuple)):
+                backfill_tags = {
+                    str(result.release_tag)
+                    for result in results
+                    if getattr(result, "is_backfill", False) is True
+                    and getattr(result, "success", False) is True
+                    and getattr(result, "was_skipped", False) is False
+                    and getattr(result, "release_tag", None)
+                }
+        backfill_count = len(
+            backfill_tags.difference(downloaded_client_app_prereleases)
+        )
         # Actual download count includes snapshots, firmware nightlies, and
         # bootloader releases for local reporting.
         downloaded_count = (
@@ -638,6 +661,7 @@ class DownloadCLIIntegration:
             + len(downloaded_firmware_nightlies)
             + len(downloaded_bootloaders)
         )
+        performed_count = downloaded_count + backfill_count
         # Notifiable count excludes snapshots/nightlies/bootloaders when their
         # notification gates are False.
         notifiable_count = (
@@ -651,6 +675,8 @@ class DownloadCLIIntegration:
         )
         if downloaded_count > 0:
             log.info(f"Downloaded {downloaded_count} new versions")
+        if backfill_count > 0:
+            log.info(f"Backfilled {backfill_count} client app prerelease version(s)")
 
         latest_versions = self.get_latest_versions()
         latest_firmware_prerelease = latest_versions.get("firmware_prerelease")
@@ -849,7 +875,7 @@ class DownloadCLIIntegration:
         )
 
         if (
-            downloaded_count == 0
+            performed_count == 0
             and not failed_downloads
             and not self.download_run_failed
             and not nightly_incomplete
@@ -861,16 +887,16 @@ class DownloadCLIIntegration:
                 "All assets are up to date.\n%s",
                 time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             )
-        elif downloaded_count == 0 and self.download_run_failed:
+        elif performed_count == 0 and self.download_run_failed:
             log.info("Download run failed; check logs for details.")
-        elif downloaded_count == 0 and failed_downloads:
+        elif performed_count == 0 and failed_downloads:
             log.info("All attempted downloads failed; check logs for details.")
-        elif downloaded_count == 0 and not failed_downloads and pipeline_lock_skipped:
+        elif performed_count == 0 and not failed_downloads and pipeline_lock_skipped:
             log.info(
                 "Skipped this run: another fetchtastic download run is active. "
                 "No new versions downloaded."
             )
-        elif downloaded_count == 0 and not failed_downloads and release_check_failed:
+        elif performed_count == 0 and not failed_downloads and release_check_failed:
             # Zero downloads, no asset-level failures, but a stable release
             # check failed (e.g. GitHub outage or rate limit). Emit a distinct
             # summary instead of claiming up to date.
@@ -878,7 +904,7 @@ class DownloadCLIIntegration:
                 "Release check failed; could not verify all sources. "
                 "No new versions downloaded."
             )
-        elif downloaded_count == 0 and not failed_downloads and bootloader_incomplete:
+        elif performed_count == 0 and not failed_downloads and bootloader_incomplete:
             bootloader_state = self.orchestrator.bootloader_run_state
             if bootloader_state == BootloaderRunState.CHECK_FAILED:
                 log.info(
@@ -891,7 +917,7 @@ class DownloadCLIIntegration:
                     "and cleanup deferred. No new versions downloaded."
                 )
         elif (
-            downloaded_count == 0
+            performed_count == 0
             and not failed_downloads
             and nightly_incomplete
             and self.orchestrator is not None
@@ -913,7 +939,7 @@ class DownloadCLIIntegration:
                     "pointer, and cleanup deferred. No new versions downloaded."
                 )
 
-        if bootloader_incomplete and (downloaded_count > 0 or failed_downloads):
+        if bootloader_incomplete and (performed_count > 0 or failed_downloads):
             log.warning(
                 "Bootloader check failed or release incomplete; tracking and retention deferred."
             )
@@ -935,9 +961,10 @@ class DownloadCLIIntegration:
                     downloaded_firmware_nightlies=notified_firmware_nightlies,
                     downloaded_bootloaders=notified_bootloaders,
                 )
-            elif downloaded_count > 0:
-                # Downloads occurred (e.g. snapshot-only with notifications
-                # disabled) but none were notifiable — send no NTFY at all.
+            elif performed_count > 0:
+                # Downloads occurred (e.g. snapshot-only or backfill with
+                # notifications disabled) but none were notifiable — send no
+                # NTFY at all.
                 pass
             elif self.orchestrator and self.orchestrator.wifi_skipped:
                 send_new_releases_available_notification(
@@ -988,6 +1015,15 @@ class DownloadCLIIntegration:
         for result in success_results:
             tag = result.release_tag
             if not tag or getattr(result, "was_skipped", False):
+                continue
+            # ``is True`` keeps MagicMock-based test doubles (auto-truthy
+            # attributes) and plain objects without the flag in the report.
+            if getattr(result, "is_backfill", False) is True:
+                # A backfilled older, already-tracked prerelease is not a
+                # newly available version: keep its tag out of the report
+                # lists and notification content. The result itself stays in
+                # the orchestrator's download results, so summaries and logs
+                # still count it.
                 continue
             kind = result.file_type
             if kind in CLIENT_APP_FILE_TYPES | ANDROID_FILE_TYPES | DESKTOP_FILE_TYPES:

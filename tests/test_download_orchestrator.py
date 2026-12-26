@@ -853,6 +853,9 @@ class TestDownloadOrchestrator:
         orchestrator.version_manager.get_release_tuple.side_effect = lambda tag: {
             "v2.7.21": (2, 7, 21),
             "v2.7.20": (2, 7, 20),
+            # Client-app tracking now also parses release tuples via
+            # _select_latest_successful_release.
+            "v2.7.11": (2, 7, 11),
         }[tag]
         orchestrator.firmware_downloader.is_release_revoked.side_effect = (
             lambda release: release is revoked
@@ -1281,6 +1284,7 @@ class TestDownloadOrchestrator:
         orch.client_app_downloader.update_release_history = Mock(return_value={})
         orch.client_app_downloader.handle_prereleases = Mock(return_value=[prerelease])
         orch.client_app_downloader.should_download_prerelease = Mock(return_value=False)
+        orch.client_app_downloader.is_prerelease_newer_than = Mock(return_value=False)
         orch.client_app_downloader.is_release_complete = Mock(return_value=True)
         orch.client_app_downloader.get_assets = Mock(
             side_effect=lambda release: release.assets

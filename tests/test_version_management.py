@@ -318,11 +318,110 @@ class TestPrereleaseBaseAdmission:
         vm = VersionManager()
         assert vm.is_prerelease_base_newer_than_stable("2.8.0", "2.7.26") is True
 
+    def test_module_helper_base_regression(self):
+        """Module-level admission helper keeps rejecting equal/older bases."""
+        assert is_prerelease_base_newer_than_stable("2.7.26", "2.7.27") is False
+
     def test_tuple_normalization_rejects_unparseable(self):
         """Unparsable inputs are still conservatively rejected after normalization."""
         vm = VersionManager()
         assert vm.is_prerelease_base_newer_than_stable("2.7", "garbage") is False
         assert vm.is_prerelease_base_newer_than_stable("garbage", "2.7.0") is False
+
+
+@pytest.mark.unit
+@pytest.mark.core_downloads
+class TestAndroidChannelTagComparison:
+    """Upstream Meshtastic-Android channel tags (v<base>-(open|closed|internal).N).
+
+    Comparison semantics: the release base is compared semantically first with
+    trailing-zero normalization; for the same base the stage order is
+    internal < closed < open < stable, and within the same channel the numeric
+    suffix decides. Different bases always win by base tuple regardless of channel.
+    """
+
+    @pytest.mark.parametrize(
+        ("version1", "version2", "expected"),
+        [
+            # Stable beats channel builds of the same base (promotion).
+            ("v2.8.6", "v2.8.6-closed.1", 1),
+            ("v2.8.6", "v2.8.6-open.1", 1),
+            # Stage order within the same base.
+            ("v2.8.6-open.1", "v2.8.6-closed.1", 1),
+            ("v2.8.6-closed.2", "v2.8.6-closed.1", 1),
+            ("v2.8.6-internal.1", "v2.8.6-closed.1", -1),
+            # Base tuple wins regardless of channel.
+            ("v2.8.6-closed.1", "v2.8.5-open.2", 1),
+            ("v2.8.5-open.2", "v2.8.6-closed.1", -1),
+            # Equal tags and case-insensitive equality.
+            ("v2.8.6-closed.1", "v2.8.6-closed.1", 0),
+            ("v2.8.6-OPEN.1", "v2.8.6-open.1", 0),
+            # Trailing-zero base normalization: 2.7 == 2.7.0, stable wins stage.
+            ("v2.7-open.1", "v2.7.0", -1),
+            ("v2.7.0", "v2.7-open.1", 1),
+            ("v2.7-open.1", "v2.7.0-open.2", -1),
+        ],
+    )
+    def test_compare_versions_channel_semantics(self, version1, version2, expected):
+        vm = VersionManager()
+        assert vm.compare_versions(version1, version2) == expected
+        assert vm.compare_versions(version2, version1) == -expected
+
+    def test_compare_versions_channel_suffix_numeric_not_alphabetic(self):
+        """Suffix 9 vs 10 must compare numerically, not alphabetically."""
+        vm = VersionManager()
+        assert vm.compare_versions("v2.8.6-open.10", "v2.8.6-open.9") == 1
+
+    def test_compare_versions_channel_vs_non_channel_prerelease_same_base(self):
+        """A same-base non-channel prerelease (rc) ranks with the stable stage."""
+        vm = VersionManager()
+        assert vm.compare_versions("v2.8.6-rc1", "v2.8.6-open.1") == 1
+        assert vm.compare_versions("v2.8.6-open.1", "v2.8.6-rc1") == -1
+
+    def test_compare_versions_channel_vs_unparsable_uses_natural_fallback(self):
+        """Channel tags keep the natural-sort fallback against non-standard text."""
+        vm = VersionManager()
+        assert vm.compare_versions("v2.8.6-open.1", "nonsense") == 1
+
+    def test_compare_versions_plain_pairs_unaffected(self):
+        """Existing PEP 440 ordering for plain versions is unchanged."""
+        vm = VersionManager()
+        assert vm.compare_versions("v2.8.6", "v2.8.6") == 0
+        assert vm.compare_versions("v1.2.3-alpha1", "v1.2.3") == -1
+        assert vm.compare_versions("v1.10", "v1.2") == 1
+
+    @pytest.mark.parametrize(
+        "tag",
+        [
+            "v2.8.6-open.1",
+            "v2.8.6-closed.1",
+            "v2.8.6-internal.1",
+            "v2.7-open.1",
+            "V2.8.6-Open.1",
+        ],
+    )
+    def test_is_prerelease_version_channel_tag(self, tag):
+        """Channel tags are prereleases."""
+        assert VersionManager().is_prerelease_version(tag) is True
+
+    def test_is_prerelease_version_stable_unchanged(self):
+        """Plain stable versions are still not prereleases."""
+        assert VersionManager().is_prerelease_version("v2.8.6") is False
+
+    def test_should_download_prerelease_same_base_promotion_order(self):
+        """Mirror of the should_download_prerelease check (comparison > 0): on the
+        same base, closed promotes internal, open promotes closed, stable promotes
+        open, and older channels never promote over newer ones."""
+        vm = VersionManager()
+
+        def promotes(new_tag: str, current: str) -> bool:
+            return vm.compare_versions(new_tag, current) > 0
+
+        assert promotes("v2.8.6-closed.1", "v2.8.6-internal.1") is True
+        assert promotes("v2.8.6-open.1", "v2.8.6-closed.1") is True
+        assert promotes("v2.8.6", "v2.8.6-open.1") is True
+        assert promotes("v2.8.6-open.1", "v2.8.6") is False
+        assert promotes("v2.8.6-internal.1", "v2.8.6-open.2") is False
 
 
 class TestPrereleaseVersionParsing:

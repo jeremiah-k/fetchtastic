@@ -5,6 +5,7 @@ import pytest
 
 from fetchtastic.constants import (
     FILE_TYPE_APP_SNAPSHOT,
+    FILE_TYPE_CLIENT_APP_PRERELEASE,
     FILE_TYPE_FIRMWARE_NIGHTLY,
     NightlyRunState,
 )
@@ -679,3 +680,43 @@ def test_failed_firmware_nightly_plus_successful_firmware(integration):
     mock_notify.assert_called_once()
     # The failed nightly must NOT be counted — nightly list stays empty.
     assert mock_notify.call_args.kwargs["downloaded_firmware_nightlies"] == []
+
+
+def test_summary_backfill_only_run_is_work_not_up_to_date(integration):
+    """A backfill-only run must not claim nothing happened or send up-to-date."""
+    integration.config["NOTIFY_ON_DOWNLOAD_ONLY"] = False
+    integration.orchestrator.download_results = [
+        DownloadResult(
+            success=True,
+            release_tag="v2.8.0-open.1",
+            file_type=FILE_TYPE_CLIENT_APP_PRERELEASE,
+            is_backfill=True,
+            was_skipped=False,
+        )
+    ]
+    integration.orchestrator.failed_downloads = []
+    integration.orchestrator.available_new_firmware_versions = []
+    integration.orchestrator.available_new_client_app_versions = []
+    mock_log = Mock()
+    with (
+        patch(
+            "fetchtastic.download.cli_integration.send_up_to_date_notification"
+        ) as mock_up_to_date,
+        patch(
+            "fetchtastic.download.cli_integration.send_download_completion_notification"
+        ) as mock_completion,
+    ):
+        integration.log_download_results_summary(
+            logger_override=mock_log,
+            elapsed_seconds=1.0,
+            downloaded_firmwares=[],
+            downloaded_client_apps=[],
+            failed_downloads=[],
+            latest_firmware_version="",
+            latest_client_app_version="",
+        )
+    mock_up_to_date.assert_not_called()
+    mock_completion.assert_not_called()
+    logs = " ".join(str(call) for call in mock_log.info.call_args_list)
+    assert "Backfilled 1 client app prerelease" in logs
+    assert "All assets are up to date" not in logs
