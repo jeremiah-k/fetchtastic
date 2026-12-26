@@ -186,6 +186,8 @@ There are two prerelease paths:
 
 Repo-prerelease latest is chronology-first. Fetchtastic prefers prerelease history `added_at` / commit chronology for real active history entries, and falls back to deterministic prerelease directory ordering only when chronology is unavailable.
 
+Client app channel tags (`-internal.N`, `-closed.N`, `-open.N`) compare by release base first and then by stage (`internal < closed < open < stable`) and numeric suffix; channel tags are prereleases. Only newly tracked client app prerelease tags are reported as downloaded in notifications; older active tags backfilled for missing selected assets are downloaded and tracked without being reported as previously downloaded versions. The latest client app release tracking records the semantic maximum completed stable release, and the legacy client app prerelease tracking file is reconciled with active prereleases or removed when none remain.
+
 ### Prerelease Admission
 
 Firmware repo-prerelease selection admits any active prerelease base whose parsed release is strictly newer than the latest stable release. This includes higher minor versions: for example, when the latest stable firmware is `2.7.26`, an active `2.8.x` prerelease base is admitted. Bases equal to or older than stable, and bases that cannot be parsed, are rejected. The latest stable release is the admission floor; there is no separate higher-minor cutoff.
