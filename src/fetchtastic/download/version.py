@@ -43,6 +43,13 @@ def _strip_trailing_zeros(t: Tuple[int, ...]) -> Tuple[int, ...]:
     return stripped
 
 
+# Upstream Meshtastic-Android channel tags (e.g. "v2.8.6-open.1", "v2.7-closed.3").
+# Same-base stage order: internal < closed < open < stable. Stable is the highest
+# stage so a stable release promotes over channel builds of the same base.
+CHANNEL_TAG_STAGE_ORDER: Dict[str, int] = {"internal": 0, "closed": 1, "open": 2}
+CHANNEL_TAG_STABLE_STAGE = 3
+
+
 class VersionManager:
     """
     Manages version parsing, comparison, and tracking for Meshtastic releases.
@@ -59,6 +66,9 @@ class VersionManager:
     VERSION_VALIDATION_RX = re.compile(VERSION_REGEX_PATTERN, re.IGNORECASE)
     PRERELEASE_VERSION_RX = re.compile(
         r"^(\d+(?:\.\d+)*)[.-](rc|dev|alpha|beta|b)\.?(\d*)$", re.IGNORECASE
+    )
+    CHANNEL_TAG_RX = re.compile(
+        r"^v?(\d+(?:\.\d+)+)-(open|closed|internal)\.(\d+)$", re.IGNORECASE
     )
     HASH_SUFFIX_VERSION_RX = re.compile(
         r"^(\d+\.\d+\.\d+)\.([a-f0-9]{6,})$",
@@ -168,9 +178,60 @@ class VersionManager:
             )
         return base_tuple or normalized_tuple
 
+    def _match_channel_tag(
+        self, version: str
+    ) -> Optional[Tuple[Tuple[int, ...], int, int]]:
+        """
+        Parse an upstream Meshtastic-Android channel tag into its comparison parts.
+
+        Recognized form: ``v?<base>-(open|closed|internal).<number>`` (case-insensitive),
+        e.g. "v2.8.6-open.1" or "v2.7-closed.3".
+
+        Returns:
+            (base_tuple, stage, channel_number) where stage follows
+            CHANNEL_TAG_STAGE_ORDER, or None when the string is not a channel tag.
+        """
+        if not version:
+            return None
+        match = self.CHANNEL_TAG_RX.match(version.strip())
+        if match is None:
+            return None
+        base = tuple(int(part) for part in match.group(1).split("."))
+        stage = CHANNEL_TAG_STAGE_ORDER[match.group(2).lower()]
+        return base, stage, int(match.group(3))
+
+    def _channel_compare_key(
+        self, version: str, tag_match: Optional[Tuple[Tuple[int, ...], int, int]]
+    ) -> Optional[Tuple[Tuple[int, ...], int, int]]:
+        """
+        Build a sortable key under channel-tag comparison semantics.
+
+        Channel tags key on their (base, stage, suffix); any other version with a
+        parseable release ranks at the stable stage of its release tuple so a
+        stable release promotes over same-base channel builds. Returns None when
+        no release tuple can be parsed, leaving comparison to the standard rules.
+        """
+        if tag_match is not None:
+            base, stage, number = tag_match
+            return _strip_trailing_zeros(base), stage, number
+        release_tuple = self.get_release_tuple(version)
+        if release_tuple is None:
+            return None
+        return _strip_trailing_zeros(release_tuple), CHANNEL_TAG_STABLE_STAGE, 0
+
     def compare_versions(self, version1: str, version2: str) -> int:
         """
         Compare two version strings using PEP 440 semantics when possible.
+
+        When either side is an upstream Meshtastic-Android channel tag
+        (``v?<base>-(open|closed|internal).<n>``, case-insensitive, optional leading
+        "v"), explicit channel semantics apply: first the release base is compared
+        semantically with trailing-zero normalization (``2.7`` == ``2.7.0``); for
+        equal bases the stage order is internal < closed < open < stable, and within
+        the same channel the numeric suffix decides. A side without a channel tag
+        ranks at the stable stage of its parsed release tuple, and different bases
+        always win by base tuple regardless of channel. If the non-channel side has
+        no parseable release, comparison falls through to the rules below.
 
         This function attempts to normalize and parse inputs as PEP 440 versions
         and, if both parse, compares them according to PEP 440 rules. If one or
@@ -184,6 +245,18 @@ class VersionManager:
         Returns:
             int: 1 if version1 > version2, 0 if equal, -1 if version1 < version2
         """
+        tag1 = self._match_channel_tag(version1)
+        tag2 = self._match_channel_tag(version2)
+        if tag1 is not None or tag2 is not None:
+            key1 = self._channel_compare_key(version1, tag1)
+            key2 = self._channel_compare_key(version2, tag2)
+            if key1 is not None and key2 is not None:
+                if key1 > key2:
+                    return 1
+                if key1 < key2:
+                    return -1
+                return 0
+
         v1 = self.normalize_version(version1)
         v2 = self.normalize_version(version2)
         if v1 is not None and v2 is not None:
@@ -455,7 +528,7 @@ class VersionManager:
         """
         Determine whether a version string denotes a prerelease.
 
-        Uses PEP 440 parsing when possible; if parsing is not available, falls back to common prerelease indicators (rc, alpha, beta, dev) and short commit-hash patterns.
+        Upstream Meshtastic-Android channel tags (e.g. "v2.8.6-open.1", "v2.7-closed.3") always denote prereleases. Otherwise uses PEP 440 parsing when possible; if parsing is not available, falls back to common prerelease indicators (rc, alpha, beta, dev) and short commit-hash patterns.
 
         Parameters:
             version (str): Version string to evaluate.
@@ -465,6 +538,11 @@ class VersionManager:
         """
         if not version:
             return False
+
+        # Upstream Meshtastic-Android channel tags (e.g. "v2.8.6-open.1",
+        # "v2.7-closed.3") are prerelease builds by definition.
+        if self._match_channel_tag(version) is not None:
+            return True
 
         # First try to use parsed Version.pre signal for accuracy
         normalized = self.normalize_version(version)
