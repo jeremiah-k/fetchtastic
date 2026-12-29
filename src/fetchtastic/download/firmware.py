@@ -66,6 +66,7 @@ from fetchtastic.device_hardware import (
 )
 from fetchtastic.log_utils import logger
 from fetchtastic.utils import (
+    add_cache_buster,
     coerce_bool,
     download_file_with_retry,
     load_file_hash,
@@ -113,6 +114,15 @@ _NIGHTLY_BUILD_TOKEN_RX = re.compile(r"(\d+\.\d+\.\d+\.[a-f0-9]{6,})", re.IGNORE
 # ``debug-elfs-*`` artifacts and does not copy them into the nightly publish
 # staging directory, so URLs synthesized for ``*.elf`` entries always 404.
 _NIGHTLY_UNPUBLISHED_TARGET_SUFFIXES = (".elf",)
+
+# Validation failures that can indicate a manifest and asset were served from
+# different CDN cache generations of a nightly republished under one build id.
+_NIGHTLY_CACHE_SKEW_REASON_PREFIXES = ("MD5 mismatch", "size mismatch")
+
+
+def _is_nightly_cache_skew_reason(reason: str) -> bool:
+    """Return True when a nightly validation failure may be CDN cache skew."""
+    return reason.startswith(_NIGHTLY_CACHE_SKEW_REASON_PREFIXES)
 
 
 def _normalize_repo_directory_listing(raw: Any, *, source: str) -> list[str]:
@@ -1227,9 +1237,7 @@ class FirmwareReleaseDownloader(BaseDownloader):
             architecture archives the release actually publishes; None when
             nothing is unmatched.
         """
-        raw_patterns = self._normalize_selection_patterns(
-            self._get_selected_patterns()
-        )
+        raw_patterns = self._normalize_selection_patterns(self._get_selected_patterns())
         if not raw_patterns:
             return None
         asset_names = [
@@ -3556,6 +3564,7 @@ class FirmwareReleaseDownloader(BaseDownloader):
                             "download_url": f"{FIRMWARE_NIGHTLY_BASE_URL}/{name}",
                             "size": f.get("bytes"),
                             "type": "file",
+                            "nightly_target_id": target_id,
                             **(
                                 {"expected_md5": str(f["md5"]).lower()}
                                 if isinstance(f.get("md5"), str) and f["md5"]
@@ -4341,11 +4350,13 @@ class FirmwareReleaseDownloader(BaseDownloader):
         return a structured DownloadResult.
 
         Path-safety, size, ZIP, manifest-JSON, and hash integrity are all
-        validated through :meth:`_validate_nightly_asset`. On any validation
-        failure the target and its stored hash are removed and the result is
-        marked non-retryable (``ERROR_TYPE_VALIDATION``). Network/download
-        failures remain retryable. The executable bit for ``*.sh`` payloads is
-        applied only after validation succeeds.
+        validated through :meth:`_validate_nightly_asset`. On MD5 or size
+        mismatch for an entry linked to a per-target manifest, the manifest
+        and asset are refreshed once through cache-busted URLs before giving
+        up. Remaining validation failures remove the target and stored hash
+        and mark the result non-retryable (``ERROR_TYPE_VALIDATION``).
+        Network/download failures remain retryable. The executable bit for
+        ``*.sh`` payloads is applied only after validation succeeds.
         """
         name = str(entry.get("name") or "")
         url = entry.get("download_url") or entry.get("browser_download_url")
@@ -4444,12 +4455,7 @@ class FirmwareReleaseDownloader(BaseDownloader):
                 file_type=FILE_TYPE_FIRMWARE_NIGHTLY,
                 is_retryable=is_retryable,
                 error_type=error_type,
-                error_details=(
-                    {"expected_md5": entry["expected_md5"]}
-                    if isinstance(entry.get("expected_md5"), str)
-                    and entry["expected_md5"]
-                    else None
-                ),
+                error_details=self._nightly_failure_details(entry),
             )
 
         if not downloaded:
@@ -4464,21 +4470,22 @@ class FirmwareReleaseDownloader(BaseDownloader):
                 file_type=FILE_TYPE_FIRMWARE_NIGHTLY,
                 is_retryable=True,
                 error_type=ERROR_TYPE_NETWORK,
-                error_details=(
-                    {"expected_md5": entry["expected_md5"]}
-                    if isinstance(entry.get("expected_md5"), str)
-                    and entry["expected_md5"]
-                    else None
-                ),
+                error_details=self._nightly_failure_details(entry),
             )
 
-        # Deterministic post-download validation. A failure here means the
-        # response itself was wrong; remove the bad file + stored hash and
-        # treat it as non-retryable so a retry cannot silently replace it.
+        # Deterministic post-download validation. A failure here can mean the
+        # manifest and asset came from different CDN cache generations of a
+        # nightly republished under one build id; retry once through
+        # cache-busted URLs before failing non-retryably.
         ok, reason = self._validate_nightly_asset(
             target_path, name, size, expected_md5=entry.get("expected_md5")
         )
         if not ok:
+            recovered = self._recover_nightly_asset_with_cache_busted_retry(
+                entry, build_id, target_path, name, str(url), reason
+            )
+            if recovered is not None:
+                return recovered
             self._remove_nightly_target_and_hash(target_path)
             logger.error(
                 "Nightly asset %s failed post-download validation: %s", name, reason
@@ -4508,6 +4515,158 @@ class FirmwareReleaseDownloader(BaseDownloader):
             file_path=target_path,
             download_url=str(url),
             file_size=size,
+            file_type=FILE_TYPE_FIRMWARE_NIGHTLY,
+        )
+
+    @staticmethod
+    def _nightly_failure_details(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Return retry metadata needed to recover a failed nightly asset."""
+        details: Dict[str, Any] = {}
+        expected_md5 = entry.get("expected_md5")
+        if isinstance(expected_md5, str) and expected_md5:
+            details["expected_md5"] = expected_md5
+        target_id = entry.get("nightly_target_id")
+        if isinstance(target_id, str) and target_id:
+            details["nightly_target_id"] = target_id
+        return details or None
+
+    @staticmethod
+    def _find_nightly_manifest_file_record(
+        manifest: Dict[str, Any], name: str
+    ) -> Optional[Dict[str, Any]]:
+        """Return the per-target manifest entry for ``name`` when present."""
+        files = manifest.get("files")
+        if not isinstance(files, list):
+            return None
+        for record in files:
+            if isinstance(record, dict) and record.get("name") == name:
+                return record
+        return None
+
+    def _recover_nightly_asset_with_cache_busted_retry(
+        self,
+        entry: Dict[str, Any],
+        build_id: str,
+        target_path: str,
+        name: str,
+        url: str,
+        original_reason: str,
+    ) -> Optional[DownloadResult]:
+        """
+        Retry a nightly asset whose manifest and bytes may straddle CDN generations.
+
+        Upstream republishes a nightly under the same build id when the commit
+        is unchanged. Cloudflare can then serve one object from the previous
+        generation and another from the current one, producing a false MD5 or
+        size mismatch. Re-fetch the entry's per-target manifest and the asset
+        with cache-busting query parameters (bypassing both the local target
+        manifest TTL and CDN edge caches), then re-validate against the fresh
+        manifest values.
+
+        Returns a DownloadResult when the retry ran (success, or a final
+        validation failure), or None when the retry could not run and the
+        caller should report the original validation failure as before.
+        """
+        if not _is_nightly_cache_skew_reason(original_reason):
+            return None
+        target_id = entry.get("nightly_target_id")
+        if not isinstance(target_id, str) or not target_id:
+            return None
+        try:
+            fresh_manifest = self.cache_manager.get_nightly_target_manifest(
+                target_id, force_refresh=True, cache_bust=True
+            )
+        except (requests.RequestException, OSError, ValueError, TypeError) as exc:
+            logger.debug(
+                "Cache-busted nightly manifest refresh failed for %s: %s", name, exc
+            )
+            return None
+        if not isinstance(fresh_manifest, dict):
+            return None
+        manifest_version = fresh_manifest.get("version")
+        if (
+            not isinstance(manifest_version, str)
+            or manifest_version.lower() != build_id.lower()
+        ):
+            return None
+        record = self._find_nightly_manifest_file_record(fresh_manifest, name)
+        if record is None:
+            return None
+        fresh_md5 = record.get("md5")
+        if not isinstance(fresh_md5, str) or not fresh_md5:
+            return None
+        fresh_md5 = fresh_md5.lower()
+        raw_bytes = record.get("bytes")
+        fresh_size = (
+            raw_bytes
+            if isinstance(raw_bytes, int)
+            and not isinstance(raw_bytes, bool)
+            and raw_bytes > 0
+            else None
+        )
+
+        logger.warning(
+            "Nightly asset %s failed validation (%s); refreshing with "
+            "cache-busted manifest and asset",
+            name,
+            original_reason,
+        )
+        ok, reason = self._validate_nightly_asset(
+            target_path, name, fresh_size, expected_md5=fresh_md5
+        )
+        if not ok:
+            # The downloaded bytes do not match the fresh manifest either
+            # (stale asset response); replace them through a cache miss.
+            self._remove_nightly_target_and_hash(target_path)
+            try:
+                downloaded = download_file_with_retry(
+                    add_cache_buster(url), target_path
+                )
+            except (requests.RequestException, OSError, ValueError) as exc:
+                logger.warning(
+                    "Cache-busted retry download failed for nightly asset %s: %s",
+                    name,
+                    exc,
+                )
+                self._remove_nightly_target_and_hash(target_path)
+                return None
+            if not downloaded:
+                self._remove_nightly_target_and_hash(target_path)
+                return None
+            ok, reason = self._validate_nightly_asset(
+                target_path, name, fresh_size, expected_md5=fresh_md5
+            )
+        if not ok:
+            self._remove_nightly_target_and_hash(target_path)
+            logger.error(
+                "Nightly asset %s failed cache-busted validation: %s", name, reason
+            )
+            return self.create_download_result(
+                success=False,
+                release_tag=build_id,
+                file_path=target_path,
+                error_message=f"nightly validation failed: {reason}",
+                download_url=url,
+                file_size=fresh_size,
+                file_type=FILE_TYPE_FIRMWARE_NIGHTLY,
+                is_retryable=False,
+                error_type=ERROR_TYPE_VALIDATION,
+            )
+
+        entry["expected_md5"] = fresh_md5
+        entry["size"] = fresh_size
+        if name.lower().endswith(".sh") and os.name != "nt":
+            try:
+                os.chmod(target_path, EXECUTABLE_PERMISSIONS)
+            except OSError:
+                pass
+        logger.info("Recovered nightly asset %s from cache-busted refresh", name)
+        return self.create_download_result(
+            success=True,
+            release_tag=build_id,
+            file_path=target_path,
+            download_url=url,
+            file_size=fresh_size,
             file_type=FILE_TYPE_FIRMWARE_NIGHTLY,
         )
 

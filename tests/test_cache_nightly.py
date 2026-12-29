@@ -127,6 +127,39 @@ def test_get_nightly_target_manifest_accepts_uppercase_hash(
     assert out == TARGET_BODY
 
 
+def test_get_nightly_target_manifest_cache_bust_bypasses_local_and_cdn_cache(
+    monkeypatch, tmp_path
+) -> None:
+    """cache_bust appends a unique query param and forces a fresh write."""
+    updated = {**TARGET_BODY, "build_epoch": TARGET_BODY["build_epoch"] + 1}
+    requested: list[str] = []
+
+    def request(_self, _method, url, **_kwargs):
+        requested.append(url)
+        return _FakeResponse(200, TARGET_BODY if len(requested) == 1 else updated)
+
+    monkeypatch.setattr("requests.Session.request", request)
+    cm = _cache(monkeypatch, tmp_path)
+    target_id = "tbeam-2.8.1.0becda3"
+
+    assert cm.get_nightly_target_manifest(target_id, force_refresh=True) == TARGET_BODY
+    fresh = cm.get_nightly_target_manifest(
+        target_id, force_refresh=True, cache_bust=True
+    )
+
+    assert fresh == updated
+    assert len(requested) == 2
+    base_url = f"https://nightly.meshtastic.org/firmware-{target_id}.mt.json"
+    assert requested[0] == base_url
+    assert requested[1].startswith(f"{base_url}?")
+    assert requested[1].partition("?")[2].startswith("fetchtastic_cachebust=")
+    cached = cm.read_json(cm.get_cache_file_path("firmware_nightly"))
+    assert (
+        cached[f"nightly:target:{target_id}"]["payload"]["build_epoch"]
+        == updated["build_epoch"]
+    )
+
+
 # ---------- fail-closed: bad id ----------
 
 
