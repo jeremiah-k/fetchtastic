@@ -1050,6 +1050,24 @@ def cleanup_legacy_hash_sidecars(base_dir: str) -> int:
     return removed
 
 
+def add_cache_buster(url: str) -> str:
+    """
+    Append a unique query parameter to a URL to bypass CDN edge caches.
+
+    Cloudflare ignores request Cache-Control/Pragma headers for cached
+    responses, but includes the query string in the cache key. The origin
+    path stays unchanged; only the cache identity is made unique.
+
+    Parameters:
+        url (str): Base URL to request.
+
+    Returns:
+        str: The URL with a unique ``fetchtastic_cachebust`` query parameter.
+    """
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}fetchtastic_cachebust={time.time_ns()}"
+
+
 def download_file_with_retry(
     url: str,
     download_path: str,

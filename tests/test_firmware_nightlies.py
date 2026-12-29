@@ -596,6 +596,7 @@ def test_fetch_firmware_nightlies_records_md5_on_entries(
     assert file_entry["expected_md5"] == sample_file["md5"].lower()
     assert file_entry["size"] == sample_file["bytes"]
     assert file_entry["download_url"] == f"{NIGHTLY_BASE}/{sample_file['name']}"
+    assert file_entry["nightly_target_id"] == f"{target['board']}-{BUILD_2_8_0}"
 
 
 def test_fetch_firmware_nightlies_omits_unpublished_elf_outputs(
@@ -2367,6 +2368,364 @@ def test_download_nightly_asset_md5_match_succeeds(downloader, mock_cache_manage
     assert os.path.exists(target)
 
 
+def _nightly_target_entry(
+    name: str,
+    *,
+    size: int,
+    expected_md5: str,
+    target_id: str = f"tbeam-{BUILD_2_8_0}",
+) -> dict:
+    """Build a nightly file entry recorded from a per-target manifest."""
+    entry = _contents_entry(name, size=size)
+    entry["download_url"] = f"{NIGHTLY_BASE}/{name}"
+    entry["expected_md5"] = expected_md5
+    entry["nightly_target_id"] = target_id
+    return entry
+
+
+def _fresh_target_manifest(name: str, payload: bytes) -> dict:
+    """Build a fresh per-target manifest body describing one published file."""
+    return {
+        "version": BUILD_2_8_0,
+        "platformioTarget": "tbeam",
+        "files": [
+            {
+                "name": name,
+                "md5": hashlib.md5(payload, usedforsecurity=False).hexdigest(),
+                "bytes": len(payload),
+            }
+        ],
+    }
+
+
+def _write_payloads(pattern: list[bytes]):
+    """Return a fake download side effect writing queued payloads in order."""
+    urls: list[str] = []
+    payloads = iter(pattern)
+
+    def _fake_download(url: str, path: str) -> bool:
+        urls.append(url)
+        Path(path).write_bytes(next(payloads))
+        return True
+
+    return urls, _fake_download
+
+
+def test_download_nightly_asset_md5_mismatch_recovers_with_cache_busted_retry(
+    downloader, mock_cache_manager
+):
+    """A stale manifest/asset pair retries once through cache-busted URLs."""
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    stale_payload = b"stale-bytes"
+    fresh_payload = b"fresh-bytes"
+    entry = _nightly_target_entry(name, size=len(stale_payload), expected_md5="0" * 32)
+    fresh_md5 = hashlib.md5(fresh_payload, usedforsecurity=False).hexdigest()
+    mock_cache_manager.get_nightly_target_manifest = Mock(
+        return_value=_fresh_target_manifest(name, fresh_payload)
+    )
+    downloader.cache_manager = mock_cache_manager
+    target = downloader.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    urls, fake_download = _write_payloads([stale_payload, fresh_payload])
+
+    with patch(
+        "fetchtastic.download.firmware.download_file_with_retry",
+        side_effect=fake_download,
+    ):
+        result = downloader.download_nightly_asset(entry, BUILD_2_8_0)
+
+    assert result.success is True
+    assert result.is_retryable is False
+    assert len(urls) == 2
+    assert urls[0] == f"{NIGHTLY_BASE}/{name}"
+    assert urls[1].startswith(f"{NIGHTLY_BASE}/{name}?")
+    assert "fetchtastic_cachebust=" in urls[1]
+    mock_cache_manager.get_nightly_target_manifest.assert_called_once_with(
+        f"tbeam-{BUILD_2_8_0}", force_refresh=True, cache_bust=True
+    )
+    assert entry["expected_md5"] == fresh_md5
+    assert entry["size"] == len(fresh_payload)
+    assert result.file_size == len(fresh_payload)
+    assert Path(target).read_bytes() == fresh_payload
+
+
+def test_download_nightly_asset_stale_binary_recovers_with_same_manifest_md5(
+    downloader, mock_cache_manager
+):
+    """A stale binary retries even when the manifest MD5 is unchanged."""
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    stale_payload = b"stale-bytes"
+    fresh_payload = b"fresh-bytes"
+    fresh_md5 = hashlib.md5(fresh_payload, usedforsecurity=False).hexdigest()
+    entry = _nightly_target_entry(name, size=len(fresh_payload), expected_md5=fresh_md5)
+    mock_cache_manager.get_nightly_target_manifest = Mock(
+        return_value=_fresh_target_manifest(name, fresh_payload)
+    )
+    downloader.cache_manager = mock_cache_manager
+    target = downloader.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    urls, fake_download = _write_payloads([stale_payload, fresh_payload])
+
+    with patch(
+        "fetchtastic.download.firmware.download_file_with_retry",
+        side_effect=fake_download,
+    ):
+        result = downloader.download_nightly_asset(entry, BUILD_2_8_0)
+
+    assert result.success is True
+    assert len(urls) == 2
+    assert entry["expected_md5"] == fresh_md5
+    assert Path(target).read_bytes() == fresh_payload
+
+
+def test_download_nightly_asset_stale_manifest_recovers_without_redownloading_asset(
+    downloader, mock_cache_manager
+):
+    """A manifest-only stale copy accepts matching downloaded bytes as-is."""
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    fresh_payload = b"fresh-bytes"
+    fresh_md5 = hashlib.md5(fresh_payload, usedforsecurity=False).hexdigest()
+    entry = _nightly_target_entry(name, size=len(fresh_payload), expected_md5="0" * 32)
+    mock_cache_manager.get_nightly_target_manifest = Mock(
+        return_value=_fresh_target_manifest(name, fresh_payload)
+    )
+    downloader.cache_manager = mock_cache_manager
+    target = downloader.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    urls, fake_download = _write_payloads([fresh_payload])
+
+    with patch(
+        "fetchtastic.download.firmware.download_file_with_retry",
+        side_effect=fake_download,
+    ):
+        result = downloader.download_nightly_asset(entry, BUILD_2_8_0)
+
+    assert result.success is True
+    assert len(urls) == 1
+    assert entry["expected_md5"] == fresh_md5
+    assert Path(target).read_bytes() == fresh_payload
+
+
+def test_download_nightly_asset_size_mismatch_recovers_with_cache_busted_retry(
+    downloader, mock_cache_manager
+):
+    """A size mismatch triggers the same cache-busted manifest and asset retry."""
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    short_payload = b"short"
+    fresh_payload = b"fresh-bytes"
+    entry = _nightly_target_entry(
+        name,
+        size=len(fresh_payload),
+        expected_md5=hashlib.md5(short_payload, usedforsecurity=False).hexdigest(),
+    )
+    mock_cache_manager.get_nightly_target_manifest = Mock(
+        return_value=_fresh_target_manifest(name, fresh_payload)
+    )
+    downloader.cache_manager = mock_cache_manager
+    target = downloader.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    urls, fake_download = _write_payloads([short_payload, fresh_payload])
+
+    with patch(
+        "fetchtastic.download.firmware.download_file_with_retry",
+        side_effect=fake_download,
+    ):
+        result = downloader.download_nightly_asset(entry, BUILD_2_8_0)
+
+    assert result.success is True
+    assert len(urls) == 2
+    assert (
+        entry["expected_md5"]
+        == hashlib.md5(fresh_payload, usedforsecurity=False).hexdigest()
+    )
+    assert entry["size"] == len(fresh_payload)
+
+
+def test_download_nightly_asset_cache_busted_retry_mismatch_fails_non_retryable(
+    downloader, mock_cache_manager
+):
+    """A cache-busted retry that still mismatches fails as a validation error."""
+    from fetchtastic.constants import ERROR_TYPE_VALIDATION
+
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    bad_payload = b"still-bad"
+    fresh_payload = b"fresh-bytes"
+    entry = _nightly_target_entry(name, size=len(bad_payload), expected_md5="0" * 32)
+    fresh_md5 = hashlib.md5(fresh_payload, usedforsecurity=False).hexdigest()
+    mock_cache_manager.get_nightly_target_manifest = Mock(
+        return_value=_fresh_target_manifest(name, fresh_payload)
+    )
+    downloader.cache_manager = mock_cache_manager
+    target = downloader.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    urls, fake_download = _write_payloads([bad_payload, bad_payload])
+
+    with patch(
+        "fetchtastic.download.firmware.download_file_with_retry",
+        side_effect=fake_download,
+    ):
+        result = downloader.download_nightly_asset(entry, BUILD_2_8_0)
+
+    assert result.success is False
+    assert result.is_retryable is False
+    assert result.error_type == ERROR_TYPE_VALIDATION
+    assert "MD5 mismatch" in (result.error_message or "")
+    assert fresh_md5 in (result.error_message or "")
+    assert entry["expected_md5"] == "0" * 32
+    assert not os.path.exists(target)
+    assert len(urls) == 2
+
+
+@pytest.mark.parametrize(
+    "manifest_kind", ["empty", "wrong-version", "missing-file", "missing-md5"]
+)
+def test_download_nightly_asset_unusable_cache_busted_manifest_fails_as_today(
+    downloader, mock_cache_manager, manifest_kind
+):
+    """A missing or malformed refreshed manifest falls back to today's failure."""
+    from fetchtastic.constants import ERROR_TYPE_VALIDATION
+
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    bad_payload = b"bad-bytes"
+    entry = _nightly_target_entry(name, size=len(bad_payload), expected_md5="0" * 32)
+    manifests = {
+        "empty": {},
+        "wrong-version": {
+            "version": "9.9.9.abcdef0",
+            "files": [{"name": name, "md5": "a" * 32, "bytes": len(bad_payload)}],
+        },
+        "missing-file": {
+            "version": BUILD_2_8_0,
+            "files": [
+                {"name": "other.bin", "md5": "a" * 32, "bytes": len(bad_payload)}
+            ],
+        },
+        "missing-md5": {
+            "version": BUILD_2_8_0,
+            "files": [{"name": name, "md5": "", "bytes": len(bad_payload)}],
+        },
+    }
+    mock_cache_manager.get_nightly_target_manifest = Mock(
+        return_value=manifests[manifest_kind]
+    )
+    downloader.cache_manager = mock_cache_manager
+    target = downloader.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    urls, fake_download = _write_payloads([bad_payload])
+
+    with patch(
+        "fetchtastic.download.firmware.download_file_with_retry",
+        side_effect=fake_download,
+    ):
+        result = downloader.download_nightly_asset(entry, BUILD_2_8_0)
+
+    assert result.success is False
+    assert result.is_retryable is False
+    assert result.error_type == ERROR_TYPE_VALIDATION
+    assert "0" * 32 in (result.error_message or "")
+    assert entry["expected_md5"] == "0" * 32
+    assert not os.path.exists(target)
+    assert len(urls) == 1
+    mock_cache_manager.get_nightly_target_manifest.assert_called_once_with(
+        f"tbeam-{BUILD_2_8_0}", force_refresh=True, cache_bust=True
+    )
+
+
+def test_download_nightly_asset_manifest_refresh_error_fails_as_today(
+    downloader, mock_cache_manager
+):
+    """A transport error refreshing the manifest falls back to today's failure."""
+    from fetchtastic.constants import ERROR_TYPE_VALIDATION
+
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    bad_payload = b"bad-bytes"
+    entry = _nightly_target_entry(name, size=len(bad_payload), expected_md5="0" * 32)
+    mock_cache_manager.get_nightly_target_manifest = Mock(
+        side_effect=requests.ConnectionError("cdn down")
+    )
+    downloader.cache_manager = mock_cache_manager
+    target = downloader.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    urls, fake_download = _write_payloads([bad_payload])
+
+    with patch(
+        "fetchtastic.download.firmware.download_file_with_retry",
+        side_effect=fake_download,
+    ):
+        result = downloader.download_nightly_asset(entry, BUILD_2_8_0)
+
+    assert result.success is False
+    assert result.is_retryable is False
+    assert result.error_type == ERROR_TYPE_VALIDATION
+    assert "0" * 32 in (result.error_message or "")
+    assert not os.path.exists(target)
+    assert len(urls) == 1
+    mock_cache_manager.get_nightly_target_manifest.assert_called_once_with(
+        f"tbeam-{BUILD_2_8_0}", force_refresh=True, cache_bust=True
+    )
+
+
+def test_download_nightly_asset_zip_integrity_failure_skips_cache_bust_retry(
+    downloader, mock_cache_manager
+):
+    """Non-hash validation failures do not fetch a fresh manifest or retry."""
+    name = f"firmware-tbeam-{BUILD_2_8_0}.zip"
+    bad_payload = b"not-a-zip!"
+    entry = _nightly_target_entry(
+        name,
+        size=len(bad_payload),
+        expected_md5=hashlib.md5(bad_payload, usedforsecurity=False).hexdigest(),
+    )
+    mock_cache_manager.get_nightly_target_manifest = Mock(return_value={})
+    downloader.cache_manager = mock_cache_manager
+    target = downloader.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    urls, fake_download = _write_payloads([bad_payload])
+
+    with patch(
+        "fetchtastic.download.firmware.download_file_with_retry",
+        side_effect=fake_download,
+    ):
+        result = downloader.download_nightly_asset(entry, BUILD_2_8_0)
+
+    assert result.success is False
+    assert "ZIP" in (result.error_message or "")
+    mock_cache_manager.get_nightly_target_manifest.assert_not_called()
+    assert len(urls) == 1
+
+
+def test_download_nightly_asset_network_failure_preserves_target_id_for_retry(
+    downloader,
+):
+    """A network failure carries the target id needed for cache-skew recovery."""
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    entry = _nightly_target_entry(name, size=4, expected_md5="a" * 32)
+    target = downloader.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+
+    with patch(
+        "fetchtastic.download.firmware.download_file_with_retry",
+        side_effect=requests.RequestException("boom"),
+    ):
+        result = downloader.download_nightly_asset(entry, BUILD_2_8_0)
+
+    assert result.success is False
+    assert result.is_retryable is True
+    assert result.error_details == {
+        "expected_md5": "a" * 32,
+        "nightly_target_id": f"tbeam-{BUILD_2_8_0}",
+    }
+
+
 def test_download_nightly_asset_executable_only_after_validation(
     downloader, mock_cache_manager
 ):
@@ -2466,6 +2825,68 @@ def test_retry_single_failure_nightly_bad_size_non_retryable(tmp_path):
 
     assert result.success is False
     assert result.is_retryable is False
+
+
+def test_retry_single_failure_nightly_md5_mismatch_recovers_with_cache_busted_retry(
+    tmp_path, mock_cache_manager
+):
+    """A retry that hits stale CDN bytes recovers through cache-busted URLs."""
+    from fetchtastic.download.orchestrator import DownloadOrchestrator
+
+    config = _make_config(tmp_path, SAVE_FIRMWARE=True)
+    orch = DownloadOrchestrator(config)
+    fd = orch.firmware_downloader
+    fd.cache_manager = mock_cache_manager
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    bad_payload = b"stale-bytes"
+    fresh_payload = b"fresh-bytes"
+    mock_cache_manager.get_nightly_target_manifest = Mock(
+        return_value=_fresh_target_manifest(name, fresh_payload)
+    )
+    target = fd.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    file_type = getattr(constants, "FILE_TYPE_FIRMWARE_NIGHTLY", "firmware_nightly")
+    failed = DownloadResult(
+        success=False,
+        release_tag=BUILD_2_8_0,
+        file_path=Path(target),
+        download_url=f"{NIGHTLY_BASE}/{name}",
+        file_size=len(bad_payload),
+        file_type=file_type,
+        is_retryable=True,
+        error_details={
+            "expected_md5": "0" * 32,
+            "nightly_target_id": f"tbeam-{BUILD_2_8_0}",
+        },
+    )
+    cache_bust_urls, cache_bust_download = _write_payloads([fresh_payload])
+
+    def _fake_retry_download(url: str, path: str) -> bool:
+        Path(path).write_bytes(bad_payload)
+        return True
+
+    with (
+        patch.object(fd, "download", side_effect=_fake_retry_download),
+        patch.object(fd, "verify", return_value=True),
+        patch(
+            "fetchtastic.download.firmware.download_file_with_retry",
+            side_effect=cache_bust_download,
+        ),
+    ):
+        result = orch._retry_single_failure(failed)
+
+    assert result.success is True
+    assert result.error_message is None
+    assert result.is_retryable is False
+    assert result.file_size == len(fresh_payload)
+    assert result.retry_count == failed.retry_count
+    assert len(cache_bust_urls) == 1
+    assert cache_bust_urls[0].startswith(f"{NIGHTLY_BASE}/{name}?")
+    assert "fetchtastic_cachebust=" in cache_bust_urls[0]
+    mock_cache_manager.get_nightly_target_manifest.assert_called_once_with(
+        f"tbeam-{BUILD_2_8_0}", force_refresh=True, cache_bust=True
+    )
 
 
 def test_finalize_nightly_transaction_partial_retry_finalizes_nothing(tmp_path):

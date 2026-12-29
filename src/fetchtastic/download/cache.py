@@ -38,6 +38,7 @@ from fetchtastic.constants import (
 )
 from fetchtastic.log_utils import logger
 from fetchtastic.utils import (
+    add_cache_buster,
     make_github_api_request,
     track_api_cache_hit,
     track_api_cache_miss,
@@ -585,6 +586,7 @@ class CacheManager:
         *,
         force_refresh: bool = False,
         session: Optional[requests.Session] = None,
+        cache_bust: bool = False,
     ) -> dict[str, Any]:
         """
         Fetch firmware-<target_id>.mt.json from nightly.meshtastic.org.
@@ -600,6 +602,10 @@ class CacheManager:
                 ``"tbeam-2.8.1.0becda3"``). Must match the strict
                 target-id regex to prevent path traversal.
             force_refresh (bool): If True, bypass the on-disk cache.
+            session (Optional[requests.Session]): Optional shared HTTP session.
+            cache_bust (bool): If True, append a unique query parameter so
+                CDN edge caches are bypassed. Pair with ``force_refresh=True``
+                to bypass the local TTL cache as well.
 
         Returns:
             dict[str, Any]: The parsed JSON document. An empty dict when
@@ -610,8 +616,11 @@ class CacheManager:
         """
         if not isinstance(target_id, str) or not _NIGHTLY_TARGET_ID_RX.match(target_id):
             raise ValueError(f"Unsafe nightly target id: {target_id!r}")
+        url = f"{FIRMWARE_NIGHTLY_BASE_URL}/firmware-{target_id}.mt.json"
+        if cache_bust:
+            url = add_cache_buster(url)
         return self._fetch_nightly_json(
-            f"{FIRMWARE_NIGHTLY_BASE_URL}/firmware-{target_id}.mt.json",
+            url,
             force_refresh=force_refresh,
             cache_key=f"nightly:target:{target_id}",
             path_description=f"nightly target manifest firmware-{target_id}.mt.json",

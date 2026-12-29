@@ -2705,6 +2705,44 @@ class DownloadOrchestrator:
             expected_md5=expected_md5,
         )
         if not ok_v:
+            target_id = (
+                details.get("nightly_target_id") if isinstance(details, dict) else None
+            )
+            if isinstance(target_id, str) and target_id:
+                entry = {
+                    "name": basename,
+                    "download_url": url,
+                    "size": failed_result.file_size,
+                    "expected_md5": expected_md5,
+                    "nightly_target_id": target_id,
+                }
+                recovered = fd._recover_nightly_asset_with_cache_busted_retry(
+                    entry, build_id, canonical, basename, url, reason
+                )
+                if recovered is not None:
+                    if recovered.success:
+                        return DownloadResult(
+                            success=True,
+                            release_tag=failed_result.release_tag,
+                            file_path=recovered.file_path,
+                            download_url=url,
+                            file_size=recovered.file_size,
+                            file_type=file_type,
+                            retry_count=failed_result.retry_count,
+                            retry_timestamp=failed_result.retry_timestamp,
+                            error_message=None,
+                            is_retryable=False,
+                        )
+                    return self._create_failure_result(
+                        failed_result,
+                        Path(canonical),
+                        url,
+                        file_type,
+                        "Retry attempt failed",
+                        recovered.error_message
+                        or "Downloaded nightly asset failed validation",
+                        is_retryable_override=False,
+                    )
             fd._remove_nightly_target_and_hash(canonical)
             return self._create_failure_result(
                 failed_result,
