@@ -2889,6 +2889,127 @@ def test_retry_single_failure_nightly_md5_mismatch_recovers_with_cache_busted_re
     )
 
 
+def test_retry_failed_downloads_recovers_pending_entry_through_finalization(
+    tmp_path, mock_cache_manager
+):
+    """Recovery through aggregation must refresh the pending entry's metadata
+    so the post-retry reconciliation can finalize the nightly transaction."""
+    from fetchtastic.download.orchestrator import DownloadOrchestrator
+
+    config = _make_config(tmp_path, SAVE_FIRMWARE=True)
+    orch = DownloadOrchestrator(config)
+    fd = orch.firmware_downloader
+    fd.cache_manager = mock_cache_manager
+    name = f"firmware-tbeam-{BUILD_2_8_0}.bin"
+    bad_payload = b"stale-bytes"
+    fresh_payload = b"fresh-payload-bytes"
+    mock_cache_manager.get_nightly_target_manifest = Mock(
+        return_value=_fresh_target_manifest(name, fresh_payload)
+    )
+    target = fd.get_nightly_target_path(BUILD_2_8_0, name, create=True)
+    if os.path.exists(target):
+        os.remove(target)
+    file_type = getattr(constants, "FILE_TYPE_FIRMWARE_NIGHTLY", "firmware_nightly")
+    stale_md5 = "0" * 32
+    pending_entry = {
+        "name": name,
+        "download_url": f"{NIGHTLY_BASE}/{name}",
+        "size": len(bad_payload),
+        "expected_md5": stale_md5,
+        "nightly_target_id": f"tbeam-{BUILD_2_8_0}",
+    }
+    failed = DownloadResult(
+        success=False,
+        release_tag=BUILD_2_8_0,
+        file_path=Path(target),
+        download_url=pending_entry["download_url"],
+        file_size=len(bad_payload),
+        file_type=file_type,
+        is_retryable=True,
+        error_details={
+            "expected_md5": stale_md5,
+            "nightly_target_id": f"tbeam-{BUILD_2_8_0}",
+        },
+    )
+    orch.failed_downloads = [failed]
+    orch.download_results = []
+    orch._pending_nightly_build_id = BUILD_2_8_0
+    orch._pending_nightly_entries = [pending_entry]
+    cache_bust_urls, cache_bust_download = _write_payloads([fresh_payload])
+
+    def _fake_retry_download(url: str, path: str) -> bool:
+        Path(path).write_bytes(bad_payload)
+        return True
+
+    with (
+        patch.object(fd, "download", side_effect=_fake_retry_download),
+        patch.object(fd, "verify", return_value=True),
+        patch(
+            "fetchtastic.download.firmware.download_file_with_retry",
+            side_effect=cache_bust_download,
+        ),
+        patch.object(fd, "update_nightly_tracking", return_value=True),
+        patch.object(fd, "cleanup_superseded_nightlies", return_value=0),
+        patch.object(fd, "update_latest_pointer_for_nightly", return_value=True),
+    ):
+        orch._retry_failed_downloads()
+        orch._finalize_nightly_transaction_if_complete()
+
+    # The retry recovered through the cache-busted URL and aggregated the
+    # refreshed size into download_results.
+    assert len(cache_bust_urls) == 1
+    assert len(orch.download_results) == 1
+    aggregated = orch.download_results[0]
+    assert aggregated.success is True
+    assert aggregated.file_size == len(fresh_payload)
+    # The pending entry was refreshed in place with the recovered metadata.
+    assert pending_entry["expected_md5"] == (
+        hashlib.md5(fresh_payload, usedforsecurity=False).hexdigest()
+    )
+    assert pending_entry["size"] == len(fresh_payload)
+    # The transaction finalized: pending state cleared.
+    assert orch._pending_nightly_build_id is None
+    assert orch._pending_nightly_entries == []
+    assert orch.nightly_run_state.value in {
+        "finalized_with_download",
+        "maintenance_only",
+    }
+
+
+def test_retry_failed_downloads_propagates_recovered_file_size(tmp_path):
+    """A successful retry's refreshed size must replace the stale size in the
+    aggregated download_results entry."""
+    from fetchtastic.download.orchestrator import DownloadOrchestrator
+
+    config = _make_config(tmp_path)
+    orch = DownloadOrchestrator(config)
+    file_type = getattr(constants, "FILE_TYPE_FIRMWARE_NIGHTLY", "firmware_nightly")
+    failed = DownloadResult(
+        success=False,
+        release_tag=BUILD_2_8_0,
+        file_path=Path(tmp_path / "asset.bin"),
+        download_url="http://x/asset.bin",
+        file_size=4,
+        file_type=file_type,
+        is_retryable=True,
+    )
+    orch.failed_downloads = [failed]
+    orch.download_results = []
+    recovered = DownloadResult(
+        success=True,
+        release_tag=BUILD_2_8_0,
+        file_path=Path(tmp_path / "asset.bin"),
+        download_url="http://x/asset.bin",
+        file_size=11,
+        file_type=file_type,
+    )
+    with patch.object(orch, "_retry_single_failure", return_value=recovered):
+        orch._retry_failed_downloads()
+
+    assert len(orch.download_results) == 1
+    assert orch.download_results[0].file_size == 11
+
+
 def test_finalize_nightly_transaction_partial_retry_finalizes_nothing(tmp_path):
     """Post-retry reconciliation must not finalize when an asset is still failing (B3)."""
     from fetchtastic.download.orchestrator import DownloadOrchestrator
